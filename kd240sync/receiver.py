@@ -200,7 +200,7 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
     def tel_status():
         tel.status({"src": "rx", "state": state, "fault": fault_reason, "g": g,
                     "rx": rx.rx, "lost": rx.lost, "reordered": rx.reordered, "bad": rx.bad,
-                    "overruns": loop.overruns, "max_jitter_us": loop.max_jitter_ns / 1e3,
+                    "overruns": loop.overruns, "realigns": loop.realigns, "max_jitter_us": loop.max_jitter_ns / 1e3,
                     "mode": str(rc.mode), "rate_hz": float(rc.rate_hz), "sample_hz": float(rc.sample_hz),
                     "max_error_deg": max_err, "timeout_ms": float(rc.timeout_ms), "sync_clock": sync,
                     "tel_errors": tel.errors, "restarts": rx.stream, "catching": catching,

@@ -43,7 +43,7 @@ Environment=SUDO_USER=$OWNER
 ExecStart=/bin/bash $HERE/scripts/tsn_up.sh $BOARD
 Restart=on-failure
 RestartSec=15
-TimeoutStartSec=180
+TimeoutStartSec=300
 
 [Install]
 WantedBy=multi-user.target

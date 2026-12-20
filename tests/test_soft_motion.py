@@ -112,5 +112,25 @@ class CatchupTests(unittest.TestCase):
         self.assertLessEqual(out["err_max_deg"], 15.0 + 2.0)
 
 
+class ClockStepTests(unittest.TestCase):
+    """Skok CLOCK_REALTIME (phc2sys pri prvej synchronizacii) nesmie nechat slucku na starej mriezke."""
+
+    def test_loop_realigns_after_realtime_step(self):
+        from unittest import mock
+        from kd240sync import timing
+        real = time.time_ns
+        shift = [0]
+        with mock.patch.object(timing.time, "time_ns", lambda: real() + shift[0]):
+            loop = timing.PeriodicLoop(0.0005, sync_clock=True)
+            for _ in range(10):
+                loop.wait()
+            shift[0] = -77 * 10**9                     # cas skoci o -77 s
+            for _ in range(timing.REALIGN_CHECK + 5):
+                loop.wait()
+            k_grid = (time.time_ns()) // loop.period_ns
+        self.assertEqual(loop.realigns, 1)
+        self.assertLessEqual(abs(loop.k - k_grid), 3)   # k zodpoveda novemu realnemu casu
+
+
 if __name__ == "__main__":
     unittest.main()

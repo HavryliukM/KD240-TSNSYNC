@@ -109,7 +109,7 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False, watchdog_s=0.0
 
     def tel_status(state):
         tel.status({"src": "tx", "state": state, "fault": fault, "rpm_set": rpm_set, "rpm_ref": ramp.value,
-                    "seq": seq, "overruns": loop.overruns, "max_jitter_us": loop.max_jitter_ns / 1e3,
+                    "seq": seq, "overruns": loop.overruns, "realigns": loop.realigns, "max_jitter_us": loop.max_jitter_ns / 1e3,
                     "mode": mode, "rate_hz": float(sc.rate_hz), "sample_hz": float(sc.sample_hz),
                     "max_rpm": float(sc.max_rpm), "ramp_rpm_s": ramp.rate, "ramp_jerk_rpm_s2": ramp.jerk,
                     "idle": idle, "sync_clock": sync,

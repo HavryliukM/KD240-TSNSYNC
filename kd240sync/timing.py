@@ -62,13 +62,19 @@ def sampling(rate_hz: float, sample_hz: float, phase_ms: float = 0.0):
     return div, phase
 
 
+REALIGN_CHECK = 64     # po kolkych terminoch sa kontroluje skok CLOCK_REALTIME
+
+
 class PeriodicLoop:
     """Periodicka slucka s absolutnymi terminmi.
 
     k je poradove cislo terminu. So sync_clock su terminy na mriezke CLOCK_REALTIME: termin k je v case
     k * perioda. Pri hodinach zosynchronizovanych cez PTP tak obe dosky vzorkuju v tych istych okamihoch
     a vzorky s rovnakym k sa daju priamo porovnat. Terminy sa planuju v CLOCK_MONOTONIC, ktory jadro
-    doladuje rovnakou frekvenciou ako CLOCK_REALTIME; mriezku rozbije len skok realneho casu.
+    doladuje rovnakou frekvenciou ako CLOCK_REALTIME; mriezku rozbije len skok realneho casu. Skok (napr.
+    phc2sys pri prvej synchronizacii posunie cas dosky 2 bez internetu o desiatky sekund) slucka zisti
+    kazdych REALIGN_CHECK terminov a mriezku znova zarovna (realigns). 21. 12. 2026 receiver spusteny pri
+    starte dosky pred synchronizaciou vzorkoval 77 s mimo mriezky dosky 1 a dashboard nemal jeho vzorky.
     Pri vynechanych terminoch slucka preskoci na dalsi termin mriezky (k narastie o pocet vynechanych).
     """
 
@@ -78,8 +84,13 @@ class PeriodicLoop:
         now = time.monotonic_ns()
         self._next = now
         self.k = 0
+        self._sync = bool(sync_clock)
+        self._chk = 0
+        self._off = 0
+        self.realigns = 0
         if sync_clock:
             off = time.time_ns() - time.monotonic_ns()      # CLOCK_REALTIME - CLOCK_MONOTONIC
+            self._off = off
             self.k = (now + off) // self._period            # prvy wait() pocka na termin k + 1
             self._next = self.k * self._period - off
         self.n = 0
@@ -101,6 +112,16 @@ class PeriodicLoop:
 
     def wait(self) -> int:
         """Pocka na dalsi termin, vrati cas v ns (monotonic)."""
+        if self._sync:
+            self._chk += 1
+            if self._chk >= REALIGN_CHECK:
+                self._chk = 0
+                off = time.time_ns() - time.monotonic_ns()
+                if abs(off - self._off) > self._period // 2:     # skok realneho casu: nova mriezka
+                    self._off = off
+                    self.k = (time.monotonic_ns() + off) // self._period
+                    self._next = self.k * self._period - off
+                    self.realigns += 1
         self._next += self._period
         self.k += 1
         now = time.monotonic_ns()
@@ -124,7 +145,7 @@ class PeriodicLoop:
         return t
 
     def stats(self) -> dict:
-        return {"cycles": self.n, "overruns": self.overruns,
+        return {"cycles": self.n, "overruns": self.overruns, "realigns": self.realigns,
                 "mean_jitter_us": (self._sum / self.n / 1e3) if self.n else 0.0,
                 "max_jitter_us": self.max_jitter_ns / 1e3}
 

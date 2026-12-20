@@ -122,6 +122,21 @@ sleep 1
 pgrep -x phc2sys >/dev/null || { echo "CHYBA: phc2sys nebezi, pozri $LOGDIR/phc2syslog"; exit 1; }
 echo "ptp4l a phc2sys bezia, logy $LOGDIR/ptplog a $LOGDIR/phc2syslog"
 
+# Pockaj, kym phc2sys zamkne hodiny (stav s2). Na doske 2 bez internetu prvy krok posunie systemovy cas
+# aj o desiatky sekund; program spusteny skor (receiver pri starte dosky) by vzorkoval mimo mriezky
+# dosky 1 (21. 12. 2026: -77 s). Sluzby kd240-receiver a kd240-dashboard sa spustia az po tomto skripte.
+SYNC_WAIT="${SYNC_WAIT:-120}"
+echo "== cakam na synchronizaciu hodin (phc2sys s2, najviac $SYNC_WAIT s)"
+for _ in $(seq 1 "$SYNC_WAIT"); do
+  grep -q " s2 " "$LOGDIR/phc2syslog" 2>/dev/null && break
+  sleep 1
+done
+if ! grep -q " s2 " "$LOGDIR/phc2syslog" 2>/dev/null; then
+  echo "CHYBA: hodiny sa nezosynchronizovali (bezi druha doska a PTP na nej?), pozri $LOGDIR/phc2syslog"
+  exit 1
+fi
+echo "== hodiny zosynchronizovane: $(grep " s2 " "$LOGDIR/phc2syslog" | tail -1)"
+
 if ping -c 3 -i 0.3 -W 1 "$PEER" >/dev/null 2>&1; then
   echo "== ping $PEER OK"
 else
