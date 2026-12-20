@@ -5,6 +5,7 @@ import signal
 import threading
 
 from . import config, motor as motor_mod, net
+from .timing import freeze_gc, try_realtime
 
 
 def main(argv=None):
@@ -31,7 +32,6 @@ def main(argv=None):
     if args.cmd == "sender" and args.rpm is not None:
         cfg["sender"]["initial_rpm"] = args.rpm
     if args.rt:
-        from .timing import try_realtime
         print("realtime:", "ok" if try_realtime() else "nepodarilo sa (potrebny root)")
 
     stop = threading.Event()
@@ -47,11 +47,15 @@ def main(argv=None):
         cmds = queue.SimpleQueue()
         threading.Thread(target=sender.stdin_commands, args=(cmds, stop), daemon=True).start()
         print("sender: prikazy 'rpm <cislo>', 'stop', 'quit'; Ctrl+C ukonci")
+        if args.rt:
+            freeze_gc()
         stats = sender.run(cfg, motor, sock, stop, commands=cmds)
     else:
         from . import receiver
         sock = net.make_receiver_socket(cfg)
         print("receiver: caka na pakety; Ctrl+C ukonci")
+        if args.rt:
+            freeze_gc()
         stats = receiver.run(cfg, motor, sock, stop)
     print("statistiky:", stats)
     return 0

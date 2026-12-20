@@ -1,4 +1,5 @@
 """Periodicka slucka s absolutnymi terminmi a statistikou jitteru."""
+import gc
 import os
 import time
 
@@ -10,6 +11,19 @@ def try_realtime(priority: int = 50) -> bool:
         return True
     except (PermissionError, AttributeError, OSError):
         return False
+
+
+def freeze_gc() -> None:
+    """Vypne cyklicky garbage collector pred RT sluckou.
+
+    Uplny zber (generacia 2) prechadza vsetky sledovane objekty a cely ten cas drzi GIL, takze stoja
+    obe vlakna procesu. Na KD240 trva asi 30 ms a receiver sa pri nom raz za niekolko minut zasekol
+    o 50 ms (20. 12. 2026). Objekty z importov a nastavenia presunie do permanentnej generacie
+    a zber vypne; slucka cykly nevytvara, pamat uvolnuje pocitanie referencii.
+    """
+    gc.collect()
+    gc.freeze()
+    gc.disable()
 
 
 class PeriodicLoop:

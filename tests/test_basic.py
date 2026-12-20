@@ -92,3 +92,15 @@ def test_ramp_limiter_limits_acceleration():
     r.jump(0.0)
     assert r.value == r.target == 0.0
     assert RampLimiter(0.0).update(0.1) == 0.0
+
+
+def test_freeze_gc_disables_collector():
+    import gc
+    from kd240sync.timing import freeze_gc
+    try:
+        freeze_gc()
+        assert not gc.isenabled()
+        assert gc.get_freeze_count() > 0
+    finally:
+        gc.unfreeze()
+        gc.enable()
