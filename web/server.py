@@ -50,6 +50,7 @@ COOKIE = "kd240_auth"
 TICK_S = 0.05
 TEL_TIMEOUT_S = 1.5
 MAX_BODY = 1024
+FAIL_DELAY_S = 0.5
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
                                "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -467,8 +468,10 @@ class Handler(BaseHTTPRequestHandler):
         cookie = self.headers.get("Cookie", "")
         for part in cookie.split(";"):
             name, _, val = part.strip().partition("=")
-            if name == COOKIE and hmac.compare_digest(val.encode(), token.encode()):
-                return True
+            if name == COOKIE:
+                if hmac.compare_digest(val.encode(), token.encode()):
+                    return True
+                time.sleep(FAIL_DELAY_S)       # spomalenie hadania tokenu
         return False
 
     def _origin_ok(self):
@@ -508,6 +511,7 @@ class Handler(BaseHTTPRequestHandler):
                 cookie = f"{COOKIE}={self.server.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"
                 self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": cookie})
             else:
+                time.sleep(FAIL_DELAY_S)
                 self._send(403, LOCKED_PAGE, "text/html; charset=utf-8")
             return
         if path == "/favicon.ico":

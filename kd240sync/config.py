@@ -45,14 +45,6 @@ DEFAULTS = {
         "speed_glitch_max_hold_s": 0.5,
         "speed_glitch_rel": 0.1,
     },
-    "sim_net": {
-        # Model TSN linky len pre demo v dashboarde (realna siet sa neovplyvnuje)
-        "delay_us": 150.0,        # typicke jednosmerne oneskorenie
-        "jitter_us": 25.0,        # smerodajna odchylka
-        "spike_prob": 0.002,      # pravdepodobnost oneskoreneho paketu
-        "spike_us": 1500.0,       # dodatocne oneskorenie pri spike
-        "loss": 0.0,              # pravdepodobnost straty paketu
-    },
     "sender": {
         "mode": "library",        # library | voltage_pi (na doske voltage_pi, rezim Speed kniznice je nepresny)
         "rate_hz": 200.0,

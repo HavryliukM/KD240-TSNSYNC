@@ -1,0 +1,117 @@
+import http.client
+import json
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+
+import web.server as ws
+
+TOKEN = "testovaci-token-0123456789abcdef"
+
+
+class FakeHub:
+    def capture(self, s):
+        return {"sample_hz": 2000.0, "t": [0.0], "k": [1], **{c: [None] for c in ws.COLUMNS}}
+
+
+class FakeDash:
+    running = True
+
+    def __init__(self):
+        self.hub = FakeHub()
+        self.calls = []
+
+    def status(self, track=False):
+        return {"mode": "demo"}
+
+    def enable(self, on):
+        self.calls.append(("enable", on))
+        return True, "ok"
+
+    def estop(self):
+        self.calls.append(("estop",))
+        return True, "stop"
+
+    def setpoint(self, rpm):
+        self.calls.append(("rpm", rpm))
+        return True, rpm
+
+    def rx_command(self, cmd):
+        self.calls.append(("rx", cmd))
+        return True, cmd
+
+
+class WebAuthTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        ws.FAIL_DELAY_S = 0.0
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), ws.Handler)
+        cls.httpd.daemon_threads = True
+        cls.httpd.dash = FakeDash()
+        cls.httpd.token = TOKEN
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def req(self, method, path, body=None, headers=None, cookie=True):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        h = dict(headers or {})
+        if cookie:
+            h["Cookie"] = f"{ws.COOKIE}={TOKEN}"
+        c.request(method, path, body, h)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r, data
+
+    def post(self, path, obj, **kw):
+        h = {"Content-Type": "application/json", **kw.pop("headers", {})}
+        return self.req("POST", path, json.dumps(obj), h, **kw)
+
+    def test_without_cookie_everything_is_closed(self):
+        for path in ("/api/status", "/api/stream", "/api/capture", "/static/app.js"):
+            self.assertEqual(self.req("GET", path, cookie=False)[0].status, 401, path)
+        self.assertEqual(self.req("GET", "/", cookie=False)[0].status, 401)
+        self.assertEqual(self.post("/api/setpoint", {"rpm": 100}, cookie=False)[0].status, 401)
+        self.assertEqual(self.post("/api/estop", {}, cookie=False)[0].status, 401)
+        r, _ = self.req("GET", "/api/status", headers={"Cookie": f"{ws.COOKIE}=zly"}, cookie=False)
+        self.assertEqual(r.status, 401)
+
+    def test_token_exchange_sets_strict_cookie(self):
+        r, _ = self.req("GET", "/?token=zly", cookie=False)
+        self.assertEqual(r.status, 403)
+        r, _ = self.req("GET", "/?token=" + TOKEN, cookie=False)
+        self.assertEqual(r.status, 303)
+        self.assertEqual(r.getheader("Location"), "/")
+        ck = r.getheader("Set-Cookie")
+        self.assertIn("HttpOnly", ck)
+        self.assertIn("SameSite=Strict", ck)
+
+    def test_post_checks(self):
+        r, _ = self.req("POST", "/api/setpoint", json.dumps({"rpm": 1}), {"Content-Type": "text/plain"})
+        self.assertEqual(r.status, 415)
+        r, _ = self.post("/api/setpoint", {"rpm": 1}, headers={"Origin": "http://zly.example", "Host": "127.0.0.1"})
+        self.assertEqual(r.status, 403)
+        for bad in ("100", None, True, float("inf")):
+            body = '{"rpm": Infinity}' if bad == float("inf") else json.dumps({"rpm": bad})
+            r, _ = self.req("POST", "/api/setpoint", body, {"Content-Type": "application/json"})
+            self.assertEqual(r.status, 400, bad)
+        r, data = self.post("/api/setpoint", {"rpm": 150})
+        self.assertEqual(r.status, 200)
+        self.assertIn(("rpm", 150.0), self.httpd.dash.calls)
+
+    def test_static_whitelist_and_headers(self):
+        r, _ = self.req("GET", "/static/../server.py")
+        self.assertEqual(r.status, 404)
+        r, _ = self.req("GET", "/static/app.js")
+        self.assertEqual(r.status, 200)
+        self.assertIn("script-src 'self'", r.getheader("Content-Security-Policy"))
+        self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+
+
+if __name__ == "__main__":
+    unittest.main()

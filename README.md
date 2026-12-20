@@ -26,7 +26,7 @@ enkodér 1 -> uhol -> UDP paket ===== TSN link =====> uhol -> regulátor polohy
 - [Príprava SD karty a dosky od nuly](#príprava-sd-karty-a-dosky-od-nuly)
 - [Nahratie kódu na dosky](#nahratie-kódu-na-dosky)
 - [Samostatné ovládanie motora (CLI bez dashboardu)](#samostatné-ovládanie-motora-cli-bez-dashboardu)
-- [Vlastný Web Dashboard (riadenie & vizualizácia)](#vlastný-web-dashboard-riadenie--vizualizácia)
+- [Webový dashboard (ovládanie a osciloskop)](#webový-dashboard-ovládanie-a-osciloskop)
 - [Simulácia na PC (bez dosiek)](#simulácia-na-pc-bez-dosiek)
 - [Nastavenie TSN siete medzi doskami](#nastavenie-tsn-siete-medzi-doskami)
 - [Spustenie na doskách krok za krokom](#spustenie-na-doskách-krok-za-krokom)
@@ -104,14 +104,15 @@ kd240-tsn-sync/
 ├── scripts/                      ← pomocné skripty pre dosky
 │   ├── setup_board.sh            ← jednorázové nastavenie dosky
 │   ├── check_env.sh              ← diagnostika stavu dosky
-│   ├── run_dashboard.sh          ← spustenie webového riadiaceho dashboardu
+│   ├── run_dashboard.sh          ← webový dashboard na doske 1 (ovládanie a osciloskop)
+│   ├── run_dashboard_receiver.sh ← receiver dosky 2 s telemetriou pre dashboard
 │   ├── run_motor_cli.sh          ← priame ovládanie motora bez dashboardu
 │   ├── run_sender.sh             ← spustenie sendera s root a cestami
 │   ├── run_receiver.sh           ← spustenie receivera s root a cestami
 │   ├── run_position_test.sh      ← skoková odozva polohy na 1 motore, záznam 2 kHz
 │   ├── upload_to_board.ps1       ← nahratie projektu z Windows cez PowerShell
 │   └── upload_to_board.sh        ← nahratie projektu z Linux/WSL cez rsync/scp
-├── web/                          ← moderný webový dashboard (bez extra závislostí)
+├── web/                          ← webový dashboard: server, spájanie telemetrie (hub.py), UI
 │   ├── server.py                 ← HTTP/REST server v čistom Pythone
 │   └── static/                   ← frontend (HTML5, glassmorphism CSS, Canvas graf)
 ├── tools/                        ← diagnostické a pomocné nástroje
@@ -361,37 +362,88 @@ Zobrazí sa interaktívny prompt `[motor_cli]`:
 
 ---
 
-## Vlastný Web Dashboard (riadenie & vizualizácia)
+## Webový dashboard (ovládanie a osciloskop)
 
-Pre komfortné grafické riadenie a živé sledovanie synchronizácie v internetovom prehliadači sme vytvorili **vlastný moderný Web Dashboard** ([`web/server.py`](web/server.py)).
+Dashboard ([`web/server.py`](web/server.py), [`web/static/`](web/static/)) ovláda pohon dosky 1 z prehliadača a ako osciloskop zobrazuje, ako presne motor dosky 2 sleduje motor dosky 1. Nemá vlastné riadiace slučky: spúšťa ten istý sender ako príkazový riadok a zobrazuje telemetriu, ktorú sender aj receiver posielajú po UDP. V prehliadači je teda presne to, čo beží pri meraniach. Nepotrebuje žiadne knižnice navyše, stačí štandardná knižnica Pythonu.
 
-Na rozdiel od AMD Bokeh dashboardu (ktorý slúži len na manuálne nastavovanie jedného nezosynchronizovaného motora):
-- **Zobrazuje oba motory súčasne** — uhol a otáčky Motora 1 (Master) aj Motora 2 (Slave).
-- **Počíta a vizualizuje regulačnú odchýlku** — číselne v stupňoch, farebným ukazovateľom aj živým Canvas grafom v reálnom čase (200 Hz slučka).
-- **Umožňuje plynulé ovládanie** — posuvník otáčok, rýchle predvoľby (±300, ±500, ±1000 RPM) a núdzové bezpečnostné zastavenie (E-Stop).
-- **Nemá žiadne externé závislosti** — beží priamo cez štandardnú knižnicu Pythonu (`http.server`, `threading`, `json`), takže na doske netreba inštalovať nič navyše.
-
-### Spustenie webového dashboardu
-
-```bash
-# 1. Spustenie na PC v simulácii (lokálna synchronizácia 2 motorov cez UDP):
-./scripts/run_dashboard.sh
-# alebo: python3 -m web.server --port 8080
-
-# 2. Spustenie na Doske 1 (Sender / Master s reálnym motorom):
-./scripts/run_dashboard.sh --mode sender --backend foc_lib --port 8080
-
-# 3. Spustenie na Doske 2 (Receiver / Slave s reálnym motorom):
-./scripts/run_dashboard.sh --mode receiver --backend foc_lib --port 8080
-
-# 4. Spustenie na jednej doske len na priame testovanie motora bez siete:
-./scripts/run_dashboard.sh --mode single --backend foc_lib --port 8080
+```
+doska 1                                              doska 2
+┌──────────────────────────────┐   TSN (VLAN 20)    ┌──────────────────────────────┐
+│ web.server (jadro 0)         │ ◄── telemetria ──── │ kd240sync receiver (--rt)    │
+│  ├─ sender (--rt, podproces) │ ─── pakety 500 Hz ─► │  voltage_pd, motor 2         │
+│  │   stdin: rpm / ping / quit│ ─── reset/enable ──► │  scripts/run_dashboard_      │
+│  └─ telemetria 127.0.0.1:5010│                      │          receiver.sh         │
+└──────────────┬───────────────┘                      └──────────────────────────────┘
+               │ HTTP + Server-Sent Events (Tailscale)
+            prehliadač
 ```
 
-Po spustení otvor v prehliadači:  
-Adresa: **`http://localhost:8080`** (na PC) alebo **`http://<IP_DOSKY>:8080`** (na doske / cez Tailscale).
+### Spustenie
 
-> Dashboard nemá prihlásenie. Na doske (`--mode sender|receiver|single`) počúva predvolene na `0.0.0.0`, takže ovládanie motora je dostupné komukoľvek v sieti. Používaj ho len v dôveryhodnej sieti (Tailscale / TSN), alebo pridaj `--host 127.0.0.1` a pripájaj sa cez SSH tunel. Demo režim počúva len na `127.0.0.1`.
+```bash
+# doska 2: receiver beží stále, bez paketov je v stave WAIT a motor 2 je uvoľnený
+scripts/run_dashboard_receiver.sh
+
+# doska 1: dashboard na Tailscale IP dosky, port 8080
+scripts/run_dashboard.sh
+
+# PC bez dosky: oba motory simulované, http://127.0.0.1:8080
+python -m web.server --mode demo
+```
+
+Adresa je `http://<IP>:8080/?token=<token>`. Token je v súbore `~/.kd240sync_dashboard_token` (práva 600, vytvorí sa pri prvom spustení). Prehliadač ho po prvom otvorení vymení za cookie a token z adresy zmizne.
+
+Pohon sa zapína v dashboarde tlačidlom **Zapnúť pohon**: vtedy sa spustí sender so žiadanou rýchlosťou 0. Motor dosky 2 začne sledovať motor dosky 1 hneď, ako prídu prvé pakety.
+
+### Ovládanie
+
+- **Žiadaná rýchlosť:** číslo alebo posuvník, odošle sa Enterom alebo tlačidlom Použiť. Rýchle hodnoty (−200 až 400, 0) sa použijú hneď. Zmena ide cez rampu senderu (`ramp_rpm_s`), limit je `sender.max_rpm`.
+- **STOP** (aj kláves **Esc**): okamžite vypne sender a pošle doske 2 príkaz `disable`, takže oba motory sa uvoľnia. Sledovanie sa potom znova zapína tlačidlom na karte dosky 2.
+- **Doska 2:** uvoľniť motor 2 alebo zapnúť sledovanie (`disable` / `enable`) a reset poruchy. Žiadny príkaz motor 2 sám neroztočí, riadi sa len podľa paketov zo sendera.
+
+### Osciloskop
+
+Štyri grafy so spoločnou časovou osou. Vzorky oboch dosiek sa spájajú podľa čísla vzorky `k` na mriežke času PTP, rovnako ako v `tools/sync_compare.py`.
+
+| Graf | Obsah |
+|---|---|
+| Otáčky | žiadaná (po rampe), motor 1, motor 2 [ot/min] |
+| Synchronizačná chyba | θ₂ − θ₁ po zarovnaní [°], len keď doska 2 sleduje |
+| Napätie Vq | výstup regulátorov oboch dosiek [V] |
+| Časový posun vzoriek | okamih vzorky doska 2 − doska 1 pre to isté `k` [µs] |
+
+- **Živý obraz** ide s frekvenciou 500 Hz (každá 4. vzorka). **Zachytiť 2 kHz** načíta zobrazené okno v plnom rozlíšení zo servera, ktorý drží posledných 30 s.
+- **Zachytiť pri zmene** funguje ako jednorazový spúšťač: pri najbližšej zmene žiadanej rýchlosti zachytí okno (25 % pred zmenou, 75 % po nej) a zastaví obraz.
+- V pozastavenom alebo zachytenom obraze: koliesko myši je zoom, ťahanie posúva, dvojklik vráti celé okno. Kurzor ukazuje hodnoty všetkých kanálov v danom okamihu.
+- Tabuľka **Merania** (posledná hodnota, priemer, min, max) a **RMS synchronizačnej chyby** sa počítajú zo zobrazeného okna. **Export CSV** uloží zobrazené okno.
+- Ak je v okne viac bodov než pixelov, graf kreslí minimum a maximum každého stĺpca pixelov, takže krátke špičky nezmiznú.
+- Farby radov sú overené na rozlíšiteľnosť pri poruchách farbocitu. Stavové farby (zelená, oranžová, červená) sú vyhradené pre stav a vždy majú ikonu a text. Svetlá téma sa zapína tlačidlom vedľa STOP.
+
+### Telemetria
+
+Modul [`kd240sync/telemetry.py`](kd240sync/telemetry.py) zapína kľúč `telemetry_addr = "ip:port"` v sekcii `[sender]` alebo `[receiver]`. Dashboard ho nastaví sám cez `--set`.
+
+- **Vzorky:** každá vzorka (2 kHz) sa zapíše do dávky a 20 vzoriek ide jedným datagramom.
+  - Sender posiela `k, θ, otáčky, u, žiadaná, posun`.
+  - Receiver posiela `k, θ, otáčky, u, posun, d_off, latencia, stav`.
+- **Stav:** 4× za sekundu ide stav ako JSON.
+- **Bez vplyvu na riadenie:** odoslanie je neblokujúce a chyby siete sa len započítajú.
+- **Príkazy pre receiver:** receiver pri odoslaní stavu prečíta príkaz (`reset`, `enable`, `disable`), ale len z adresy, kam posiela telemetriu.
+
+Synchronizačná chyba vzorky `k` je `e = θ₂ − d_off − g·θ₁`, kde `g = direction · ratio` a `d_off = off_local − g·off_remote` je posun zo zarovnania pri prechode do RUN.
+
+### Bezpečnosť a obmedzenia
+
+- **Prihlásenie:** všetky požiadavky okrem prihlasovacej stránky vyžadujú cookie s tokenom (HttpOnly, SameSite=Strict, porovnanie v konštantnom čase).
+- **Ochrana POST:** POST musí mať `Content-Type: application/json` a `Origin` zhodný s `Host`. Hodnoty sa overujú (rpm musí byť konečné číslo, orezáva sa na `max_rpm`).
+- **Hlavičky:** stránka má prísnu Content-Security-Policy bez inline skriptov. Text zo servera ide do stránky len cez `textContent`.
+- **Bez TLS:** prevádzka nie je šifrovaná. Dashboard počúva len na Tailscale adrese dosky (šifrovaný tunel), alebo s `HOST=127.0.0.1` cez SSH tunel. Na verejnú sieť nepatrí.
+- **Root:** server na doske beží ako root (knižnica motora, SCHED_FIFO pre sender). Sám beží na jadre 0, sender cez `taskset` na jadrách 1 až 3.
+- **Watchdog:** sender spustený dashboardom má watchdog 1,5 s. Ak dashboard spadne alebo prestane posielať `ping`, sender zastaví motor. Pri vypnutí dashboardu (Ctrl+C, SIGTERM) sa pohon vypne.
+- **SSH počas merania:** prihlásenie cez SSH počas merania oneskorí vzorky asi na 1 s (pozri [Synchronizované vzorkovanie](#synchronizované-vzorkovanie-oboch-pohonov)). Dashboard sám vzorkovanie nenarúša, beží mimo jadier RT slučky.
+- **Demo na Windows:** Windows nie je RT systém. Slučky vynechávajú cykly a posun vzoriek v deme je stovky µs až ms, preto má demo vyšší limit `overrun_factor`. Zmysluplné časovanie je len na doskách.
+
+Predchádzajúci dashboard (režimy sender, receiver a single s vlastnými slučkami) je v histórii gitu, commit 0194bb5 a starší.
 
 ---
 
@@ -748,13 +800,6 @@ ka_rad_s2_per_a = 2500       # Ka sústavy [rad/s^2 na A]; na reálnom motore od
 spike_deg = 45               # skoková zmena chyby za cyklus → FAULT
 sat_s = 0.6                  # výstup nasýtený dlhšie → FAULT
 max_torque_a = 2.0           # tvrdý strop limitu momentu
-
-[sim_net]                    # model TSN linky len pre demo v dashboarde
-delay_us = 150
-jitter_us = 25
-spike_prob = 0.002
-spike_us = 1500
-loss = 0.0
 ```
 
 ---
@@ -1058,7 +1103,7 @@ Qbv na výstupnom porte `eth2` dosky 1 (cyklus 1 ms zarovnaný na sekundu PTP, 5
 - Skontroluj smer s malým momentom. **Zlý smer pri spätnej väzbe spôsobí rozbeh namiesto tlmenia!**
 - Softvérové poistky: limit momentu, watchdog, STOP, limit chyby polohy → všetky vedú k `motor.stop()`
 - **Dohľad nad regulátorom** (`kd240sync/safety.py`, sekcia `[safety]`): v každom cykle kontroluje nečíselné hodnoty, chybu polohy, skokovú zmenu chyby (`spike_deg`), dlho nasýtený výstup (`sat_s`), kmitanie, prekročenie rýchlosti (`overspeed_factor` × `sender.max_rpm`) a výpadok slučky (`overrun_factor`). Pri akejkoľvek anomálii zastaví motor a prejde do FAULT.
-- **Zosilnenia sa overujú pred použitím.** Kp, Kd a Ki (z TOML aj z dashboardu) prejdú testom stability na modeli sústavy (dvojitý integrátor so ziskom `Ka`, oneskorenie 1 vzorka, prúdová slučka) pre `Ka` v rozsahu 0,5 až 2 násobok nominálnej hodnoty. Nestabilné hodnoty sa automaticky znížia a dashboard zobrazí upozornenie. Limit momentu, slew a limit chyby majú tvrdé stropy (`max_torque_a`, `max_slew_a_s`, `max_error_cap_deg`).
+- **Zosilnenia sa overujú pred použitím.** Kp, Kd a Ki z TOML prejdú testom stability na modeli sústavy (dvojitý integrátor so ziskom `Ka`, oneskorenie 1 vzorka, prúdová slučka) pre `Ka` v rozsahu 0,5 až 2 násobok nominálnej hodnoty. Nestabilné hodnoty sa automaticky znížia a vypíše sa upozornenie `[safety]` (v dashboarde ako udalosť). Limit momentu, slew a limit chyby majú tvrdé stropy (`max_torque_a`, `max_slew_a_s`, `max_error_cap_deg`).
 - Záruka platí pre model. **`safety.ka_rad_s2_per_a` treba odmerať na reálnom motore** (sekcia Ladenie regulátora), do vtedy je to odhad zo simulácie.
 - Pri `SIGKILL` alebo páde sa softvérové poistky neuplatnia → **spoliehaj na fyzické odpojenie 24 V**
 - **Nepoužívaj režim Open Loop** (priame Vd/Vq) — motor sa môže nekontrolovane rozbehnúť
