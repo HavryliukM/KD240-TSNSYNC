@@ -250,6 +250,11 @@ class Dashboard:
         self.tx_state_prev = self.rx_state_prev = None
         self.rx_catch_prev = False
         self.rpm_cmd = 0.0
+        # Poistka operatora: bez ziadnej prihlasenej poziadavky (prehliadac posiela /api/ping kazde 2 s)
+        # dlhsie nez operator_timeout s sa pohon vypne ako pri STOP. 21. 12. 2026 PC stratilo siet pocas
+        # merania a pohon by inak bezal dalej na poslednej rychlosti. 0 = vypnute.
+        self.op_timeout = float(getattr(args, "operator_timeout", 15.0))
+        self.last_op = time.monotonic()
         tel_target = f"127.0.0.1:{args.tel_port}"
         allowed = {"127.0.0.1"}
         if self.mode == "board":
@@ -362,6 +367,19 @@ class Dashboard:
         self.sender.stop(wait=False)
         self.events.add("info", "Doska 1: vypínam pohon, motor sa uvoľní")
         return True, "vypina sa"
+
+    def operator_seen(self):
+        self.last_op = time.monotonic()
+
+    def _operator_watchdog(self):
+        if self.op_timeout <= 0 or not self.sender.alive() or self.sender.stopping:
+            return
+        gone = time.monotonic() - self.last_op
+        if gone > self.op_timeout:
+            self.sender.stop(wait=False)
+            sent = self.tel.command("disable")
+            self.events.add("critical", f"Žiadne spojenie s ovládaním {gone:.0f} s: pohon dosky 1 vypnutý"
+                            + (", motor dosky 2 uvoľnený" if sent else ""))
 
     def estop(self):
         self.sender.stop(wait=False)
@@ -520,6 +538,7 @@ class Dashboard:
         while self.running:
             t0 = time.monotonic()
             try:
+                self._operator_watchdog()
                 self.hub.advance()
                 data = self.hub.take_live()
                 st = self.status(track=True)
@@ -619,6 +638,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(401, {"ok": False, "error": "chyba prihlasenie"})
             return
+        getattr(self.dash, "operator_seen", lambda: None)()
         if path == "/":
             self._static("index.html")
         elif path.startswith("/static/"):
@@ -627,6 +647,8 @@ class Handler(BaseHTTPRequestHandler):
             self._stream()
         elif path == "/api/status":
             self._send(200, self.dash.status())
+        elif path == "/api/ping":
+            self._send(200, {"ok": True})
         elif path in ("/api/capture", "/api/capture.csv"):
             try:
                 s = float(parse_qs(url.query).get("s", ["10"])[0])
@@ -695,6 +717,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"ok": False, "error": "Neplatný JSON."})
             return
         dash = self.dash
+        getattr(dash, "operator_seen", lambda: None)()
         path = urlparse(self.path).path
         try:
             if path == "/api/enable":
@@ -771,6 +794,8 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--tel-port", type=int, default=5010, help="UDP port telemetrie")
     ap.add_argument("--token-file", default="~/.kd240sync_dashboard_token")
+    ap.add_argument("--operator-timeout", type=float, default=15.0, metavar="S",
+                    help="vypni pohon, ak S sekund nepride ziadna poziadavka z prehliadaca (0 = vypnute)")
     args = ap.parse_args(argv)
     if args.config_tx is None:
         args.config_tx = "config/board1.toml" if args.mode == "board" else "config/demo_board1.toml"

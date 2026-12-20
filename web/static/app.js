@@ -1685,5 +1685,7 @@
   setRunButtons();
   connect();
   setInterval(() => { renderStats(); if (S.mode === "live") renderInfo(); }, 300);
+  // poistka operatora: server vypne pohon, ak 15 s nepride ziadna poziadavka (napr. PC stratilo siet)
+  setInterval(() => { fetch("/api/ping", { credentials: "same-origin", cache: "no-store" }).catch(() => {}); }, 2000);
   requestAnimationFrame(frame);
 })();

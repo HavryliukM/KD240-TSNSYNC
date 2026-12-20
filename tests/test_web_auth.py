@@ -158,5 +158,30 @@ class DashboardTuneTests(unittest.TestCase):
         self.assertIn("telemetriu", res)
 
 
+class OperatorWatchdogTests(unittest.TestCase):
+    """Bez poziadaviek z prehliadaca dlhsie nez operator_timeout sa pohon vypne (strata siete PC)."""
+
+    def setUp(self):
+        args = ws.argparse.Namespace(mode="demo", config_tx="config/demo_board1.toml",
+                                     config_rx="config/demo_board2.toml", tel_port=0, operator_timeout=0.2)
+        self.dash = ws.Dashboard(args)
+
+    def tearDown(self):
+        self.dash.tel.close()
+
+    def test_drive_stops_without_operator(self):
+        calls = []
+        self.dash.sender.alive = lambda: True
+        self.dash.sender.stopping = False
+        self.dash.sender.stop = lambda wait=False: calls.append("stop")
+        self.dash.operator_seen()
+        self.dash._operator_watchdog()
+        self.assertEqual(calls, [])
+        ws.time.sleep(0.25)
+        self.dash._operator_watchdog()
+        self.assertEqual(calls, ["stop"])
+        self.assertTrue(any("Žiadne spojenie" in e["text"] for e in self.dash.events.since(0)))
+
+
 if __name__ == "__main__":
     unittest.main()
