@@ -57,18 +57,19 @@ Knižnica AMD ponúka režimy Speed, Torque a Open Loop. **Polohový režim nie 
 
 ### Protokol paketu
 
-UDP datagram, port 5005, 36 bajtov, little-endian (verzia 2 od 20. 12. 2026; verzia 1 mala 28 bajtov bez `t_sample_ns`):
+UDP datagram, port 5005, 40 bajtov, little-endian (verzia 3 od 20. 12. 2026; verzia 1 mala 28 bajtov bez `t_sample_ns` a `alpha_rpm_s`):
 
 | Pole | Typ | Popis |
 |------|-----|-------|
 | `magic` | uint16 | `0x4B54` — ochrana pred cudzími paketmi |
-| `version` | uint8 | `2` |
+| `version` | uint8 | `3` |
 | `flags` | uint8 | bit 0 = VALID, bit 1 = STOP |
 | `seq` | uint32 | poradové číslo paketu |
 | `t_tx_ns` | uint64 | čas odoslania (CLOCK_REALTIME, ns) |
 | `t_sample_ns` | uint64 | čas vzorky, z ktorej je `theta_deg` (CLOCK_REALTIME, ns); 0 = neznámy |
 | `theta_deg` | float64 | rozvinutý uhol motora 1 [°] |
 | `omega_rpm` | float32 | rýchlosť motora 1 [rpm] |
+| `alpha_rpm_s` | float32 | zrýchlenie žiadanej rýchlosti sendera (rampa) [rpm/s] pre priamu väzbu receivera |
 
 ---
 
@@ -603,23 +604,30 @@ Nástroj spáruje vzorky podľa k a vypíše rozdiel času vzoriek oboch dosiek,
 synchronizmu (poloha motora 2 − poloha motora 1 v tom istom okamihu, po zarovnaní pri štarte) po úsekoch profilu
 a rozdiel rýchlostí. Graf uloží do `<rx>_sync.png`.
 
-> 20. 12. 2026, oba skutočné motory, profil 100 → 200 → −100 → 0 ot/min (61 s, ~121 700 párov vzoriek):
+> 20. 12. 2026, oba skutočné motory, profil 100 → 200 → −100 → 0 ot/min (61 s, ~121 700 párov vzoriek; počas sync1
+> a sync2 som sa prihlásil cez SSH, v sync3 nie):
 >
-> | | sync1: vek od prijatia paketu | sync2: vek od vzorky (`sample_age`) |
-> |---|---|---|
-> | rozdiel času vzoriek dosiek: priemer / p95 / max | −6,7 / 22,7 / 561 µs | −5,4 / 20,6 / 494 µs |
-> | vynechané vzorky doska 1 / doska 2 | 57 / 38 | 42 / 35 |
-> | synchronizmus, celý beh: priemer / RMS / max | −0,23° / 1,00° / 5° | +0,02° / 0,86° / 4° |
-> | ustálené 100 ot/min: priemer / RMS | −0,45° / 0,81° | +0,02° / 0,66° |
-> | ustálené 200 ot/min: priemer / RMS | −0,85° / 1,30° | 0,00° / 1,03° |
-> | ustálené −100 ot/min: priemer / RMS | +0,36° / 0,75° | −0,01° / 0,67° |
-> | rozbehy a zmeny rýchlosti: RMS / max | 1,86° / 4° | 1,96° / 4° |
-> | pakety / stratené | 12 175 / 0 | 12 173 / 0 |
+> | | sync1: vek od prijatia paketu | sync2: vek od vzorky (`sample_age`) | sync3: + zrýchlenie (`kaff`) |
+> |---|---|---|---|
+> | rozdiel času vzoriek dosiek: priemer / p95 / max | −6,7 / 22,7 / 561 µs | −5,4 / 20,6 / 494 µs | −5,0 / 18,9 / 497 µs |
+> | vynechané vzorky doska 1 / doska 2 | 57 / 38 | 42 / 35 | 31 / 33 |
+> | synchronizmus, celý beh: priemer / RMS / max | −0,23° / 1,00° / 5° | +0,02° / 0,86° / 4° | +0,01° / 0,77° / 4° |
+> | ustálené 100 ot/min: priemer / RMS | −0,45° / 0,81° | +0,02° / 0,66° | 0,00° / 0,66° |
+> | ustálené 200 ot/min: priemer / RMS | −0,85° / 1,30° | 0,00° / 1,03° | 0,00° / 0,99° |
+> | ustálené −100 ot/min: priemer / RMS | +0,36° / 0,75° | −0,01° / 0,67° | −0,02° / 0,65° |
+> | rozbehy a zmeny rýchlosti: RMS / max | 1,86° / 4° | 1,96° / 4° | **1,23°** / 4° |
+> | pakety / stratené | 12 175 / 0 | 12 173 / 0 | 12 176 / 0 |
 >
 > - V sync1 motor 2 sústavne zaostával o ~0,7 ms (pri 200 ot/min je to 0,85°), hoci regulátor držal priemernú
 >   chybu voči svojej referencii na nule (±0,01°). Referencia sa predpovedala len o vek od prijatia paketu
 >   (0,3–0,5 ms), chýbal čas sendera od čítania polohy po odoslanie a cesta sieťou. Log receivera to neukáže,
 >   odhalilo to až porovnanie vzoriek z toho istého okamihu.
+> - V sync2 motor 2 počas rampy 500 ot/min/s (3 000 °/s²) zaostával o 2–3° a po nej prekmitol o +0,7 až +1,4°:
+>   chýbalo napätie na zrýchlenie. Sender preto posiela zrýchlenie svojej rampy (`alpha_rpm_s`) a receiver pridá
+>   `kaff · a`, kde `kaff = tau · kff = 0,06 s · 0,00037 = 2,2·10⁻⁵ V na °/s²` z modelu motora (bez ladenia).
+>   V sync3 je priemerná chyba počas rampy 100 → 200 ot/min −0,5 až +1,4° (predtým až −3,1°). Zostávajú prechody
+>   ovplyvnené trením: prechod cez nulovú rýchlosť pri reverze (asi −2,9° na 150 ms) a zastavenie (+3° na chvíľu,
+>   potom +1°, čo je na hranici rozlíšenia).
 > - Knižnica AMD dáva polohu v celých stupňoch. Rozdiel dvoch takto zaokrúhlených polôh má aj pri dokonalom
 >   synchronizme RMS asi 0,41° (√(2/12)), takže vlastná chyba sledovania pri 100 ot/min je asi √(0,66² − 0,41²) ≈ 0,5°.
 > - Rozdiel rýchlostí z polohy (okno 50 ms) má priemer 0,00 a RMS 3,2 ot/min, čo je krok 1° za 50 ms (3,3 ot/min).
@@ -713,6 +721,7 @@ kp_v_per_deg = 0.028
 kd_v_per_dps = 0.0010
 ki_v_per_deg_s = 0.05
 kff_v_per_dps = 0.00037      # priama väzba na žiadanú rýchlosť
+kaff_v_per_dps2 = 2.2e-5     # priama väzba na zrýchlenie rampy sendera (tau * kff), 0 = vypnuté
 voltage_limit_v = 1.0        # asi 450 rpm na V nad mŕtvym pásmom 0.09 V; stojaci motor odoberie asi 0.33 A na 1 V
 
 [receiver.torque_pd]         # na doske nepoužiteľné: kModeTorque knižnice AMD uplatní zmenu momentu len každých 0.5 s

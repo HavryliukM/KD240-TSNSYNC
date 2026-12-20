@@ -44,6 +44,9 @@ slew_v_s = 100
 kfc_v = 0.11
 cogging_table = "config/cogging_board2.csv"
 cogging_gain = 1.0
+# Priama vazba na zrychlenie rampy sendera (paket alpha_rpm_s), z modelu motora tau * kff = 0.06 * 0.00037.
+# 20. 12. 2026 (sync3): zaostavanie pri rampe 500 ot/min/s 2 az 3 deg zmizlo, zmeny rychlosti RMS 1.96 -> 1.23 deg.
+kaff_v_per_dps2 = 2.2e-5
 
 [receiver.torque_pd]
 # Nepouziva sa (mode = "voltage_pd"). Startovacie hodnoty zo SIMULACIE, nie z realneho motora.
