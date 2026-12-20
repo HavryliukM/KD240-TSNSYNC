@@ -55,9 +55,9 @@ class HoldTests(unittest.TestCase):
         self.assertTrue(c.holding)
         self.assertEqual(out, 0.0)
         self.assertEqual(c.integ, 0.0)
-        c.update(1.5, 0.0, 0.002, 0.0)               # hysterezia: do 2 * hold_deg stale drzi
+        c.update(1.4, 0.0, 0.002, 0.0)               # hysterezia: do 1.5 * hold_deg stale drzi
         self.assertTrue(c.holding)
-        c.update(2.5, 0.0, 0.002, 0.0)
+        c.update(2.0, 0.0, 0.002, 0.0)
         self.assertFalse(c.holding)
 
     def test_no_hold_while_motor_1_moves(self):

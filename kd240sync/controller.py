@@ -26,7 +26,9 @@ class TorquePD:
     kvantovani polohy 1 deg kmital okolo nuly +-1 deg (~22 Hz, +-0.13 V; dashboard 20. 12. 2026).
     Drzanie zacne, az ked stoji aj motor 2 (|w_ref - w| <= hold_dps): inak by sa po zapnuti drzania este
     dotocil a ostal stat az ~2 deg od cielia (21. 12. 2026, RMS 1.7 az 2.0 deg na nule).
-    Drzanie skonci, ked chyba prekroci 2 * hold_deg alebo sa motor 1 pohne.
+    Drzanie skonci, ked chyba prekroci 1.5 * hold_deg alebo sa motor 1 pohne. Poloha je v celych stupnoch, takze
+    pri hold_deg 1 sa motor 2 dorovna uz pri chybe 2 deg (s hranicou 2 * hold_deg ostaval na nule 2 deg od ciela,
+    lebo motor 1 sa po vypnuti napatia este dotocil; 21. 12. 2026).
     """
 
     def __init__(self, kp, kd, ki=0.0, limit_a=0.3, slew_a_s=50.0, i_limit_a=0.05, deadband_deg=0.0,
@@ -47,7 +49,7 @@ class TorquePD:
     def _hold(self, e_deg, w_err_dps, w_ref_dps, a_ref_dps2):
         still = abs(w_ref_dps) <= self.hold_dps and abs(a_ref_dps2) < 1.0
         if self.holding:
-            if not still or abs(e_deg) > 2.0 * self.hold_deg:
+            if not still or abs(e_deg) > 1.5 * self.hold_deg:
                 self.holding = False
         elif still and abs(e_deg) <= self.hold_deg and abs(w_err_dps) <= self.hold_dps:
             self.holding = True

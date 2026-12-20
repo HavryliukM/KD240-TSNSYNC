@@ -129,7 +129,7 @@ DEFAULTS = {
                        # z modelu motora tau * kff = 0.06 s * 0.00037 = 2.2e-5
                        "kaff_v_per_dps2": 0.0,
                        # drzanie pri stati (TorquePD): motor 1 stoji (|w| <= hold_dps, bez zrychlenia) a chyba
-                       # do hold_deg -> vystup 0, integrator 0; koniec pri chybe nad 2 * hold_deg. 0 = vypnute
+                       # do hold_deg -> vystup 0, integrator 0; koniec pri chybe nad 1.5 * hold_deg. 0 = vypnute
                        "hold_deg": 0.0, "hold_dps": 30.0,
                        # tabulka coggingu (tools/build_cogging_table.py), "" = vypnute; gain na postupne zapnutie
                        "cogging_table": "", "cogging_gain": 1.0},
