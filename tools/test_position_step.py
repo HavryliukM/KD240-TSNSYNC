@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from kd240sync import position_test
 from kd240sync.config import load
 from kd240sync.motor import create as create_motor
-from kd240sync.timing import try_realtime
+from kd240sync.timing import freeze_gc, try_realtime
 
 
 def main():
@@ -72,6 +72,8 @@ def main():
                 print(f"--- beh {k + 1}/{args.repeat}")
                 if k:
                     time.sleep(args.pause)
+            if args.rt:
+                freeze_gc()                         # zber pamate by slucku zasekol o ~30 ms
             res = position_test.run(cfg, motor, steps, args.sample_hz, args.control_hz, args.ramp_dps,
                                     args.settle, args.max_error, args.max_rpm, args.spin_us)
             report(res, out)
