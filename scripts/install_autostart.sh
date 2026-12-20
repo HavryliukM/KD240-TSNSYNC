@@ -40,7 +40,7 @@ StartLimitIntervalSec=0
 Type=oneshot
 RemainAfterExit=yes
 Environment=SUDO_USER=$OWNER
-ExecStart=$HERE/scripts/tsn_up.sh $BOARD
+ExecStart=/bin/bash $HERE/scripts/tsn_up.sh $BOARD
 Restart=on-failure
 RestartSec=15
 TimeoutStartSec=180
@@ -61,7 +61,7 @@ Environment=HOME=$HOMEDIR
 WorkingDirectory=$HERE
 # dashboard pocuva na Tailscale IP: po zapnuti na nu pocka najviac 90 s
 ExecStartPre=/bin/sh -c 'for i in \$(seq 90); do tailscale ip -4 >/dev/null 2>&1 && exit 0; sleep 1; done; exit 0'
-ExecStart=$HERE/scripts/run_dashboard.sh
+ExecStart=/bin/bash $HERE/scripts/run_dashboard.sh
 Restart=always
 RestartSec=5
 
@@ -79,7 +79,7 @@ Wants=kd240-tsn.service
 [Service]
 Environment=HOME=$HOMEDIR
 WorkingDirectory=$HERE
-ExecStart=$HERE/scripts/run_dashboard_receiver.sh
+ExecStart=/bin/bash $HERE/scripts/run_dashboard_receiver.sh
 Restart=always
 RestartSec=5
 
