@@ -228,7 +228,7 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
         err_max = max(err_max, abs(err))
         if rc.log_path:
             log.append((time.monotonic() - t0, state, pkt.seq, ref, local, err, out,
-                        age_s * 1e3, lat_ms))
+                        age_s * 1e3, lat_ms, t_ns))
         tnow = time.monotonic()
         if not quiet and tnow - last_print >= float(rc.status_period_s):
             last_print = tnow
@@ -256,7 +256,7 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
             with open(rc.log_path, "w", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(["t_s", "state", "seq", "ref_deg", "local_deg", "err_deg",
-                            "output", "age_ms", "lat_ms"])
+                            "output", "age_ms", "lat_ms", "t_ns"])
                 w.writerows(log)
         if slog is not None and slog.n:
             slog.write_csv(rc.sample_log_path)
