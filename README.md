@@ -395,9 +395,26 @@ Adresa je `http://<IP>:8080/?token=<token>`. Token je v súbore `~/.kd240sync_da
 
 Pohon sa zapína v dashboarde tlačidlom **Zapnúť pohon**: vtedy sa spustí sender so žiadanou rýchlosťou 0. Motor dosky 2 začne sledovať motor dosky 1 hneď, ako prídu prvé pakety.
 
+### Automatické spustenie po zapnutí dosiek
+
+[`scripts/install_autostart.sh`](scripts/install_autostart.sh) `1|2` nainštaluje služby systemd (raz na každej doske, od 21. 12. 2026 nainštalované na oboch):
+
+| Doska | Služba | Obsah |
+|---|---|---|
+| 1 a 2 | `kd240-tsn` | `scripts/tsn_up.sh 1|2` (firmvér, TSN, PTP); pri chybe, napr. druhá doska ešte nemá linku, nový pokus o 15 s |
+| 1 | `kd240-dashboard` | `scripts/run_dashboard.sh`, najprv počká na Tailscale IP (najviac 90 s) |
+| 2 | `kd240-receiver` | `scripts/run_dashboard_receiver.sh` |
+
+Overené dvoma reštartmi oboch dosiek naraz: asi 2 minúty po zapnutí bežia PTP (slave rms 25 až 34 ns), receiver aj dashboard a dashboard vidí dosku 2. Na doske 1 sa čaká najviac 60 s na jednorazovú synchronizáciu NTP. Žiadna služba motor neroztočí. `scripts/install_autostart.sh off` služby odinštaluje.
+
+Na PC skript [`scripts/open_dashboard.ps1`](scripts/open_dashboard.ps1) počká, kým dashboard odpovedá, a otvorí ho v prehliadači. Adresu s tokenom drží v `%USERPROFILE%\.kd240sync_dashboard_url.txt` a token nevypisuje. Prepínač `-Shortcut` vytvorí ikonu na ploche, `-Restart` reštartuje služby na oboch doskách.
+
 ### Ovládanie
 
-- **Žiadaná rýchlosť:** číslo alebo posuvník, odošle sa Enterom alebo tlačidlom Použiť. Rýchle hodnoty (−200 až 400, 0) sa použijú hneď. Zmena ide cez rampu senderu (`ramp_rpm_s`), limit je `sender.max_rpm`.
+- **Žiadaná rýchlosť:** číslo alebo posuvník, odošle sa Enterom alebo tlačidlom Použiť. Rýchle hodnoty (−400 až 500, 0) sa použijú hneď. Zmena ide cez rozbeh senderu, limit je `sender.max_rpm`.
+- **Rozbeh pri zmene:** Pomalý 100, Mäkký 250 (predvolený), Stredný 500, Rýchly 1000 ot/min/s. Rozbeh je S-krivka (`RampLimiter` s obmedzením jerku, jerk = 4 × zrýchlenie, plné zrýchlenie po 0,25 s): rýchlosť sa mení plynulo a zrýchlenie v pakete (`alpha_rpm_s`, dopredná väzba `kaff` dosky 2) nemá skoky. 0 → 400 ot/min pri 250 ot/min/s trvá 1,85 s, 400 → −400 asi 3,4 s. Príkaz senderu `ramp <rpm/s> [<jerk>]`, endpoint `POST /api/ramp {"rpm_s": …}`; platí hneď aj pri ďalšom zapnutí.
+- **Na nule:** keď žiadaná dobehne na 0 a motor 1 je pod `idle_rpm` (5 ot/min), sender dá 0 V a vynuluje PI. Motor dosky 2 pri stojacom motore 1 a chybe do `hold_deg` (1°) tiež 0 V a vynuluje integrátor; drží ho cogging a trenie. Predtým PI dosky 1 držal −0,2 V a motor 1 sa chvel ±3 ot/min a motor 2 kmital ±1° (±0,13 V, ~22 Hz). Karty ukazujú „stojí, 0 V“ a režim dosky 2 „drží na nule“.
+- **Zapnutie sledovania za behu:** prvých 0,3 s po prechode do RUN posúva receiver zarovnanie tak, aby chyba nepresiahla `catchup_deg` (15°), kým motor 2 nedobehne motor 1 (režim „dobieha motor 1“). Predtým zapnutie pri 400 ot/min skončilo poruchou „chyba polohy +62°“.
 - **STOP** (aj kláves **Esc**): okamžite vypne sender a pošle doske 2 príkaz `disable`, takže oba motory sa uvoľnia. Sledovanie sa potom znova zapína tlačidlom na karte dosky 2.
 - **Doska 2:** uvoľniť motor 2 alebo zapnúť sledovanie (`disable` / `enable`) a reset poruchy. Žiadny príkaz motor 2 sám neroztočí, riadi sa len podľa paketov zo sendera.
 - **Opakované zapnutie:** receiver na doske 2 beží stále. Každý nový sender čísluje pakety od 0, preto receiver paket s nižším číslom berie ako začiatok nového prúdu, ak bol odoslaný neskôr než posledný prijatý (hodiny sendera) alebo ak pakety 0,5 s neprišli. Oneskorený paket starého prúdu ostáva odmietnutý. Do 20. 12. 2026 receiver po prvom STOP všetky ďalšie pakety zahodil ako „mimo poradia“ a motor 2 sa už nerozbehol. Počet spustení sendera je na karte Sieť.
@@ -414,6 +431,10 @@ Karta **Doladenie regulátorov** mení zosilnenia za behu, bez reštartu ([`kd24
 - **Prenos:** doska 1 dostane príkaz `set <kľúč> <hodnota>` na štandardný vstup sendera, doska 2 rovnaký príkaz po UDP (ako `reset` / `enable`). `defaults` vráti hodnoty z konfigurácie.
 - **Overenie:** každý kľúč má pevný rozsah (server aj doska ho overia). Kp, Kd a Ki dosky 2 musia navyše prejsť tou istou kontrolou robustnej stability ako pri štarte (`safety.clamp_gains` s modelom Ka_v). Nestabilnú kombináciu doska 2 odmietne a ponechá posledné platné hodnoty; správa navrhne bezpečné hodnoty.
 - **Platnosť:** zmena dosky 1 sa pri vypnutom pohone uloží a použije pri ďalšom zapnutí (`--set speed_pi.…`). Zmena dosky 2 platí, kým beží receiver. Natrvalo treba hodnoty prepísať do `config/board1.toml` alebo `config/board2.toml`; karta ich ukáže ako hotový TOML.
+
+### Posledné zmeny
+
+Karta **Posledné zmeny** drží posledných 10 vyhodnotených zmien žiadanej rýchlosti: zmenu a čas, trvanie rampy, ustálenie motora 2, posun motora 2 voči motoru 1 v ms a najväčšiu odchýlku polohy. Červeno je odchýlka nad polovicu limitu a neustálená zmena. Klik na riadok zmenu ukáže v grafe aj v karte Odozva. **CSV** uloží všetky metriky oboch motorov (oneskorenie, nábeh, prekmit, ustálenie) pre prácu.
 
 ### Osciloskop
 
@@ -615,9 +636,9 @@ Pred štartom:
 
 1. Oba motory upevnené a nezaťažené, ruky mimo rotorov
 2. Po ruke máš vypnutie 24 V pri oboch doskách
-3. `board2.toml`: `mode = "voltage_pd"`, `voltage_limit_v = 1.0` (asi 400 ot/min), `max_error_deg = 60`, `timeout_ms = 50`,
+3. `board2.toml`: `mode = "voltage_pd"`, `voltage_limit_v = 1.5` (asi 620 ot/min, do 21. 12. 2026 1.0 V = asi 400), `max_error_deg = 60`, `timeout_ms = 50`,
    tabuľka coggingu motora dosky 2
-4. `board1.toml`: `max_rpm = 500`; receiver s limitom 1,0 V nestíha viac ako asi 300 ot/min
+4. `board1.toml`: `max_rpm = 500`; receiver s limitom 1,5 V zvládne aj 500 ot/min (s 1,0 V padal na chybe polohy pri 480)
 5. TSN sieť a PTP bežia (`scripts/tsn_up.sh` na oboch doskách, `ping 111.222.0.20` OK)
 
 Postup:
@@ -810,7 +831,7 @@ kd_v_per_dps = 0.0010
 ki_v_per_deg_s = 0.05
 kff_v_per_dps = 0.00037      # priama väzba na žiadanú rýchlosť
 kaff_v_per_dps2 = 2.2e-5     # priama väzba na zrýchlenie rampy sendera (tau * kff), 0 = vypnuté
-voltage_limit_v = 1.0        # asi 450 rpm na V nad mŕtvym pásmom 0.09 V; stojaci motor odoberie asi 0.33 A na 1 V
+voltage_limit_v = 1.5        # asi 450 rpm na V nad mŕtvym pásmom 0.09 V; stojaci motor odoberie asi 0.33 A na 1 V
 
 [receiver.torque_pd]         # na doske nepoužiteľné: kModeTorque knižnice AMD uplatní zmenu momentu len každých 0.5 s
 kp_a_per_deg = 0.011         # proporcionálny člen
