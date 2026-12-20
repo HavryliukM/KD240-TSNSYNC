@@ -970,26 +970,34 @@ Qbv na výstupnom porte `eth2` dosky 1 (cyklus 1 ms zarovnaný na sekundu PTP, 5
 `sudo qbv_sched -c eth2 config/qbv_eth2_board1.cfg`, kontrola `qbv_sched -g eth2`, vypnutie `sudo qbv_sched eth2 off`.
 
 > 20. 12. 2026, simulované motory na oboch doskách (100 ot/min, synchronizované vzorkovanie), riadiace pakety
-> 200 Hz s PCP 4, záťaž ~280 Mbit/s z dosky 1 na dosku 2 počas 30 s (Python generátor, 1 400 B):
+> 200 Hz s PCP 4, pozadová záťaž z dosky 1 počas 30 s (Python generátor, 1 400 B). Hodnoty počas záťaže
+> (bez prvej a poslednej sekundy):
 >
-> | beh | záťaž | stratené riadiace pakety počas záťaže | najdlhší výpadok | latencia: medián / p99 / max |
+> | beh | záťaž | stratené riadiace pakety | najdlhší výpadok | latencia: medián / p99 |
 > |---|---|---|---|---|
-> | L0 | žiadna | 2 z 6 003 (0 %) | 5 ms | 0,23 / 0,41 / 0,86 ms |
-> | L1, L1b, L1c | PCP 0 (best effort) | 37 až 47 % | 55 až 70 ms | 0,15 / 0,37 / 0,53 ms |
-> | L1cam | PCP 0, záznam CAM pre prúd na oboch prepínačoch | 40 % | 60 ms | podobne ako L1 |
-> | L1Qbv | PCP 0, Qbv na `eth2` dosky 1 | 6 % | 15 ms | 1,15 / 1,30 / 1,85 ms |
-> | L2 | PCP 4 (rovnaká trieda ako riadenie) | 2 z 6 056 (0 %) | 5 ms | 0,12 / 0,30 / 0,89 ms |
+> | L0 | žiadna | 0 % | 5 ms | 0,23 / 0,41 ms |
+> | R050 | 50 Mbit/s, PCP 0 (best effort) | 8 % | 10 ms | 0,12 / 0,33 ms |
+> | R100 | 100 Mbit/s, PCP 0 | 10 % | 15 ms | 0,13 / 0,42 ms |
+> | R200 | 200 Mbit/s, PCP 0 | 30 % | 35 ms | 0,14 / 0,41 ms |
+> | L1 (3 opakovania) | ~280 Mbit/s, PCP 0 | 37 až 47 % | 55 až 70 ms | 0,15 / 0,37 ms |
+> | LF | ~270 Mbit/s, PCP 0, na cudziu MAC: na doske 2 ide na nezapojený `eth1`, nie do koncového bodu | **0 %** | 5 ms | 0,23 / 0,39 ms |
+> | L2 | ~270 Mbit/s, PCP 4 (rovnaká trieda ako riadenie) | 0 % | 5 ms | 0,12 / 0,30 ms |
+> | L1Qbv | ~275 Mbit/s, PCP 0, Qbv na `eth2` dosky 1 | 6 % | 15 ms | 1,15 / 1,30 ms |
 >
-> - **Best-effort záťaž s nižšou prioritou spôsobí stratu 37 až 47 % riadiacich paketov**, záťaž v rovnakej
->   triede nie. Výpadky 55 až 70 ms sú dlhšie než `timeout_ms = 50`: skutočný motor dosky 2 by sa pri nich uvoľnil.
-> - Rámce sa strácajú v TSN hardvéri: na doske 2 chýbajú už vo fronte ovládača `rxq1` (socket riadenia aj fronta
->   jadra majú 0 zahodených), všetky rámce záťaže PCP 0 idú do `rxq0`. Nepomohlo presmerovanie riadiacich rámcov
->   na doske 1 do druhého DMA kanála koncového bodu (`tc ... flower vlan_prio 4 action skbedit queue_mapping 1`,
->   inak ovládač posiela všetko cez `txq0`) ani záznamy v CAM. Qbv na výstupe dosky 1 straty zmenšil, ale riadiace
->   pakety pod záťažou čakali takmer celý cyklus (~1 ms), akoby boli v rovnakej fronte ako best effort.
->   Príčinu treba dohľadať v dokumentácii Xilinx TSN IP (klasifikácia PCP → fronta v prepínači).
-> - Pod záťažou je medián latencie nižší (0,12 až 0,15 ms namiesto 0,23 ms): jadro 0 nespí, čo podporuje hypotézu,
->   že druhá úroveň latencie (~0,23 ms) je prebúdzanie jadra.
+> - **Riadiace pakety sa strácajú pri príjme v koncovom bode dosky 2**, keď doň súčasne prichádza best-effort
+>   prevádzka: rámce PCP 0 idú do kanála MCDMA `rxq0`, riadiace (PCP 4) do `rxq1` a tie chýbajú už v ovládači
+>   (socket aj fronta jadra 0 zahodených). Rovnaká záťaž, ktorá koncový bod dosky 2 obíde (LF), ani záťaž v kanáli
+>   `rxq1` (L2) straty nespôsobí, takže výstup dosky 1, oba prepínače aj linka sú v poriadku. Straty sú už pri
+>   50 Mbit/s. Pravdepodobne sa pri spracovaní kanála best effort zastaví spoločný prúd MCDMA (koncový bod je
+>   store-and-forward) a prichádzajúce ST rámce sa nezmestia. Veľkosť kruhov ovládač meniť nedovolí (`ethtool -g`).
+> - Pri ~280 Mbit/s sú výpadky 55 až 70 ms dlhšie než `timeout_ms = 50`: skutočný motor dosky 2 by sa uvoľnil.
+>   **Do koncového bodu prijímajúcej dosky preto počas riadenia nesmie ísť best-effort prevádzka**, alebo musí mať
+>   PCP 4. Qbv na výstupe dosky 1 straty zmenší (best effort prichádza len v polovici cyklu), ale za cenu latencie ~1,1 ms.
+> - Nepomohlo: druhý TX DMA kanál na doske 1 (`tc ... flower vlan_prio 4 action skbedit queue_mapping 1`; ovládač
+>   inak posiela všetko cez `txq0`, čo zodpovedá chybe opravenej v ovládači AMD 2026.2 pre rámce s VLAN značkou
+>   v dátach) ani záznamy v CAM prepínačov.
+> - Latencia: keď jadro 0 dosky 2 spracúva záťaž, medián je 0,12 ms, keď spí (L0, LF), 0,23 ms. Druhá úroveň latencie
+>   je teda prebúdzanie jadra.
 
 ---
 
