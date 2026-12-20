@@ -44,21 +44,37 @@ class SCurveTests(unittest.TestCase):
 
 
 class HoldTests(unittest.TestCase):
-    def test_output_goes_to_zero_at_standstill(self):
+    def test_output_freezes_at_standstill(self):
         c = TorquePD(0.028, 0.001, 0.05, 1.5, 100.0, 0.3, 0.1, kfc=0.11, hold_deg=1.0, hold_dps=30.0)
         for _ in range(50):                         # mimo drzania: integrator nazbiera
             c.update(3.0, 0.0, 0.002, 0.0)
         self.assertGreater(abs(c.out), 0.05)
         self.assertFalse(c.holding)
+        for _ in range(74):                         # 0.148 s pokoja: este nedrzi
+            c.update(0.6, 0.0, 0.002, 0.0)
+        self.assertFalse(c.holding)
+        out0 = c.update(0.6, 0.0, 0.002, 0.0)
+        integ0 = c.integ
+        self.assertTrue(c.holding)                  # po 0.15 s drzi, napatie aj integrator zmrazene
+        self.assertGreater(abs(out0), 0.01)         # nie 0 V ako povodne drzanie
         for _ in range(100):
-            out = c.update(0.6, 0.0, 0.002, 0.0)
-        self.assertTrue(c.holding)
-        self.assertEqual(out, 0.0)
-        self.assertEqual(c.integ, 0.0)
+            out = c.update(0.0, 0.0, 0.002, 0.0)
+        self.assertEqual(out, out0)
+        self.assertEqual(c.integ, integ0)
         c.update(1.4, 0.0, 0.002, 0.0)               # hysterezia: do 1.5 * hold_deg stale drzi
         self.assertTrue(c.holding)
-        c.update(2.0, 0.0, 0.002, 0.0)
+        out = c.update(2.0, 0.0, 0.002, 0.0)
         self.assertFalse(c.holding)
+        self.assertLess(abs(out - out0), 0.1)       # pokracuje zo zmrazeneho stavu, bez skoku
+
+    def test_flicker_does_not_reset_integrator(self):
+        """Skutocna chyba ~1.5 deg, poloha v celych stupnoch preblikava 1/2: drzanie sa nesmie zapnut
+        (21. 12. 2026 to integrator stale nuloval a motor 2 ostal stat 2 az 4 deg od ciela)."""
+        c = TorquePD(0.028, 0.001, 0.05, 1.5, 100.0, 0.3, 0.1, hold_deg=1.0, hold_dps=30.0)
+        for i in range(500):
+            c.update(1.0 if i % 3 else 2.0, 0.0, 0.002, 0.0)
+        self.assertFalse(c.holding)
+        self.assertGreater(c.integ, 0.05)           # integrator tlaci motor 2 k cielu
 
     def test_no_hold_while_motor_1_moves(self):
         c = TorquePD(0.028, 0.001, 0.05, 1.5, 100.0, 0.3, 0.1, hold_deg=1.0, hold_dps=30.0)
@@ -71,7 +87,8 @@ class HoldTests(unittest.TestCase):
         c = TorquePD(0.028, 0.001, 0.05, 1.5, 100.0, 0.3, 0.1, hold_deg=1.0, hold_dps=30.0)
         c.update(0.5, -120.0, 0.002, 0.0)            # motor 1 stoji, motor 2 sa dotaca 20 ot/min
         self.assertFalse(c.holding)
-        c.update(0.5, -6.0, 0.002, 0.0)              # motor 2 stoji
+        for _ in range(75):
+            c.update(0.5, -6.0, 0.002, 0.0)          # motor 2 stoji 0.15 s
         self.assertTrue(c.holding)
 
 

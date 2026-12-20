@@ -1201,7 +1201,7 @@
     for (const b of document.querySelectorAll("#rampSeg button")) b.setAttribute("aria-pressed", String(+b.dataset.ramp === ra));
     if (running && st.tx.idle) $("fSet").textContent = `${fmt(st.tx.rpm_set, 0)} ot/min · stojí, 0 V`;
     $("fRxMode").textContent = st.rx.state !== "RUN" ? "–" : st.rx.catching ? "dobieha motor 1"
-      : st.rx.holding ? "drží na nule (0 V)" : "sleduje polohu";
+      : st.rx.holding ? "drží polohu (napätie zmrazené)" : "sleduje polohu";
     $("fTxCtrl").textContent = st.tx.ctrl ? `${st.tx.ctrl} · ${hz(st.tx.rate_hz)}` : "–";
     $("fRxCtrl").textContent = st.rx.ctrl ? `${st.rx.ctrl} · ${hz(st.rx.rate_hz)}` : "–";
     $("fRxLimit").textContent = st.rx.max_error_deg != null ? `${fmt(st.rx.max_error_deg, 0)}°` : "–";

@@ -21,23 +21,23 @@ class TorquePD:
 
     Rovnaka trieda sluzi aj pre napatovy rezim (voltage_pd): jednotky vystupu su potom volty.
 
-    Drzanie pri stati (hold_deg > 0): ked motor 1 stoji (|w_ref| <= hold_dps, nulove zrychlenie) a chyba je
-    do hold_deg, vystup ide na nulu a integrator sa vynuluje. Motor drzi cogging a trenie. Bez toho PD(I) pri
-    kvantovani polohy 1 deg kmital okolo nuly +-1 deg (~22 Hz, +-0.13 V; dashboard 20. 12. 2026).
-    Drzanie zacne, az ked stoji aj motor 2 (|w_ref - w| <= hold_dps): inak by sa po zapnuti drzania este
-    dotocil a ostal stat az ~2 deg od cielia (21. 12. 2026, RMS 1.7 az 2.0 deg na nule).
-    Drzanie skonci, ked chyba prekroci 1.5 * hold_deg alebo sa motor 1 pohne. Poloha je v celych stupnoch, takze
-    pri hold_deg 1 sa motor 2 dorovna uz pri chybe 2 deg (s hranicou 2 * hold_deg ostaval na nule 2 deg od ciela,
-    lebo motor 1 sa po vypnuti napatia este dotocil; 21. 12. 2026).
+    Drzanie pri stati (hold_deg > 0): ked motor 1 stoji (|w_ref| <= hold_dps, nulove zrychlenie), motor 2 stoji
+    (|w_ref - w| <= hold_dps) a chyba je do hold_deg nepretrzite aspon hold_s, vystup aj integrator sa zmrazia.
+    Bez toho PD(I) pri kvantovani polohy 1 deg kmital okolo nuly +-1 deg (~22 Hz, +-0.13 V; dashboard
+    20. 12. 2026). Drzanie skonci, ked chyba prekroci 1.5 * hold_deg alebo sa motor 1 pohne; regulator potom
+    pokracuje zo zmrazeneho stavu, bez skoku.
+    Povodne drzanie davalo vystup na 0 V a nulovalo integrator (21. 12. 2026): motor 2 vtedy v jamke coggingu
+    poskocil (-27 ot/min), drzanie skoncilo a integrator zacinal od nuly. Pri skutocnej chybe ~1.5 deg poloha
+    preblikavala 1/2 deg, drzanie sa zaplo pri kazdom 1 a motor ostaval stat 2 az 4 deg od ciela.
     """
 
     def __init__(self, kp, kd, ki=0.0, limit_a=0.3, slew_a_s=50.0, i_limit_a=0.05, deadband_deg=0.0,
-                 kff=0.0, kfc=0.0, fc_w0_dps=10.0, kaff=0.0, hold_deg=0.0, hold_dps=0.0):
+                 kff=0.0, kfc=0.0, fc_w0_dps=10.0, kaff=0.0, hold_deg=0.0, hold_dps=0.0, hold_s=0.15):
         self.kp, self.kd, self.ki, self.kff = kp, kd, ki, kff
         self.kaff = float(kaff)
         self.kfc, self.fc_w0 = float(kfc), max(1e-6, float(fc_w0_dps))
         self.deadband = float(deadband_deg)
-        self.hold_deg, self.hold_dps = float(hold_deg), float(hold_dps)
+        self.hold_deg, self.hold_dps, self.hold_s = float(hold_deg), float(hold_dps), float(hold_s)
         self.limit, self.slew, self.i_limit = limit_a, slew_a_s, i_limit_a
         self.reset()
 
@@ -45,24 +45,26 @@ class TorquePD:
         self.integ = 0.0
         self.out = 0.0
         self.holding = False
+        self.calm_s = 0.0
 
-    def _hold(self, e_deg, w_err_dps, w_ref_dps, a_ref_dps2):
+    def _hold(self, e_deg, w_err_dps, w_ref_dps, a_ref_dps2, dt):
         still = abs(w_ref_dps) <= self.hold_dps and abs(a_ref_dps2) < 1.0
         if self.holding:
             if not still or abs(e_deg) > 1.5 * self.hold_deg:
                 self.holding = False
+                self.calm_s = 0.0
         elif still and abs(e_deg) <= self.hold_deg and abs(w_err_dps) <= self.hold_dps:
-            self.holding = True
+            self.calm_s += dt
+            self.holding = self.calm_s >= self.hold_s - 1e-9
+        else:
+            self.calm_s = 0.0
         return self.holding
 
     def update(self, e_deg, w_err_dps, dt, w_ref_dps=0.0, u_ff=0.0, a_ref_dps2=0.0):
         """u_ff = dalsi dopredny clen vo vystupnych jednotkach (napr. tabulka coggingu podla uhla),
         a_ref_dps2 = ziadane zrychlenie [deg/s^2] pre clen kaff."""
-        if self.hold_deg > 0.0 and self._hold(e_deg, w_err_dps, w_ref_dps, a_ref_dps2):
-            self.integ = 0.0
-            step = self.slew * dt
-            self.out = _clamp(0.0, self.out - step, self.out + step)
-            return self.out
+        if self.hold_deg > 0.0 and self._hold(e_deg, w_err_dps, w_ref_dps, a_ref_dps2, dt):
+            return self.out                 # zmrazene napatie aj integrator: motor ostane, kde stoji
         # mala mrtva zona okolo nuly: kvantovanie enkodera by inak v kluzi vyrabalo
         # trvale mikro-kmity momentu (motor sa 'chvie' na -0.1 rpm)
         e_raw = e_deg
