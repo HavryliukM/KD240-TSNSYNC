@@ -1,14 +1,16 @@
-/* KD240 TSN Sync: ovladanie pohonu a osciloskop (bez externych kniznic).
-   Data: Server-Sent Events /api/stream (500 Hz ziva vzorka, 20 sprav/s), zachytenie /api/capture (2 kHz).
-   Vsetok text z dat a zo servera ide do DOM cez textContent. */
+/* KD240 TSN Sync: ovladanie pohonu, doladenie regulatorov a osciloskop (bez externych kniznic).
+   Data: Server-Sent Events /api/stream, 20 sprav/s, kazda s novymi vzorkami v plnom rozliseni 2 kHz
+   (stlpce float32 v base64). Prehliadac drzi poslednych 30 s, z nich kresli, pocita statistiky a
+   vyhodnocuje odozvu na kazdu zmenu ziadanej rychlosti. Vsetok text z dat a zo servera ide do DOM cez textContent. */
 "use strict";
 
 (() => {
   const $ = (id) => document.getElementById(id);
   const COLS = ["wref", "w1", "w2", "e", "u1", "u2", "skew", "lat", "st2"];
-  const LIVE_SECONDS = 24;
-  const LIVE_HZ = 500;
-  const CAPTURE_MARGIN_S = 0.6;
+  const KEEP_S = 30;            // kolko sekund drzi prehliadac v plnom rozliseni
+  const STATS_MIN_S = 2;        // statistiky v zivom obraze aspon z poslednych 2 s
+  const MIN_RPM_MS = 20;        // odchylka v ms (= uhol / rychlost) len nad touto rychlostou
+  const STEP = { PRE: 0.1, SETTLE: 0.6, MIN_DELTA: 5, MAX_S: 12, SMOOTH_MS: 10, HOLD_MS: 5 };
 
   // ---------- formatovanie ----------
   const nfCache = new Map();
@@ -25,36 +27,47 @@
     const s = nf(d).format(Math.abs(v) < 0.5 * 10 ** -d ? 0 : v);
     return s.replace("-", "−");
   }
-  // v tabulke: velke cisla bez zbytocnych desatinnych miest, aby sa stlpce zmestili
-  function fmtc(v, d) {
+  function fmtSigned(v, d) {
     if (!Number.isFinite(v)) return "–";
-    const a = Math.abs(v);
-    return fmt(v, a >= 1000 ? 0 : a >= 100 ? Math.min(d, 1) : d);
+    return (v > 0.5 * 10 ** -d ? "+" : "") + fmt(v, d);
   }
   function decimalsOf(step) {
     const s = String(+step.toFixed(6));
     const i = s.indexOf(".");
     return i < 0 ? 0 : s.length - i - 1;
   }
+  function niceStep(raw) {
+    if (!(raw > 0)) return 1;
+    const p = 10 ** Math.floor(Math.log10(raw));
+    const n = raw / p;
+    return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+  }
+  // ms s rozumnym poctom desatinnych miest
+  function fmtMs(v) {
+    if (!Number.isFinite(v)) return "–";
+    const a = Math.abs(v);
+    return fmt(v, a >= 100 ? 0 : a >= 10 ? 1 : 2) + " ms";
+  }
 
-  // ---------- kanaly a panely ----------
+  // ---------- kanaly ----------
   const CH = {
-    wref: { name: "Žiadaná", short: "Žiadaná", unit: "ot/min", d: 0, dt: 0, key: "ref", color: "--s-ref", width: 1.5 },
-    w1: { name: "Motor 1", short: "Motor 1", unit: "ot/min", d: 1, dt: 1, key: "m1", color: "--s-m1", width: 2 },
-    w2: { name: "Motor 2", short: "Motor 2", unit: "ot/min", d: 1, dt: 1, key: "m2", color: "--s-m2", width: 2 },
-    e: { name: "Chyba θ₂ − θ₁", short: "Chyba", unit: "°", d: 2, dt: 2, key: "err", color: "--s-err", width: 2 },
-    u1: { name: "Napätie motor 1", short: "Vq 1", unit: "V", d: 3, dt: 2, key: "m1", color: "--s-m1", width: 2 },
-    u2: { name: "Napätie motor 2", short: "Vq 2", unit: "V", d: 3, dt: 2, key: "m2", color: "--s-m2", width: 2 },
-    skew: { name: "Posun vzoriek", short: "Posun", unit: "µs", d: 1, dt: 1, key: "skew", color: "--s-skew", width: 2 },
-    lat: { name: "Latencia siete", short: "Latencia", unit: "ms", d: 3, dt: 3, key: null },
+    wref: { name: "Žiadaná", unit: "ot/min", d: 1, key: "ref", color: "--s-ref", width: 1.5, smooth: false },
+    w1: { name: "Motor 1", unit: "ot/min", d: 1, key: "m1", color: "--s-m1", width: 2, smooth: true },
+    w2: { name: "Motor 2", unit: "ot/min", d: 1, key: "m2", color: "--s-m2", width: 2, smooth: true },
+    e: { name: "Odchýlka θ₂ − θ₁", unit: "°", d: 2, key: "err", color: "--s-err", width: 2, smooth: true },
+    ems: { name: "Motor 2 voči motoru 1", unit: "ms", d: 2, key: "err", color: "--s-err", width: 2, smooth: false },
+    lat: { name: "Latencia siete", unit: "ms", d: 3, key: "skew", color: "--s-skew", width: 2, smooth: false },
+    skew: { name: "Posun vzoriek", unit: "µs", d: 1, key: "skew", color: "--s-skew", width: 2, smooth: false },
+    u1: { name: "Vq motor 1", unit: "V", d: 3, key: "m1", color: "--s-m1", width: 2, smooth: true },
+    u2: { name: "Vq motor 2", unit: "V", d: 3, key: "m2", color: "--s-m2", width: 2, smooth: true },
   };
   const PANES = [
-    { id: "speed", series: ["wref", "w1", "w2"], minSpan: 20, zero: false, symmetric: false },
-    { id: "err", series: ["e"], minSpan: 1, zero: true, symmetric: true },
-    { id: "volt", series: ["u1", "u2"], minSpan: 0.2, zero: true, symmetric: false },
-    { id: "skew", series: ["skew"], minSpan: 20, zero: true, symmetric: true },
+    { id: "speed", series: () => ["wref", "w1", "w2"], minSpan: () => 20, zero: false, symmetric: false },
+    { id: "err", series: () => [S.eunit === "ms" ? "ems" : "e"], minSpan: () => 2, zero: true, symmetric: true },
+    { id: "timing", series: () => [S.timing], minSpan: () => (S.timing === "lat" ? 0.2 : 20),
+      zero: true, symmetric: false, sym: () => S.timing === "skew" },
+    { id: "volt", series: () => ["u1", "u2"], minSpan: () => 0.2, zero: true, symmetric: false },
   ];
-  const TABLE_ROWS = ["wref", "w1", "w2", "e", "u1", "u2", "skew", "lat"];
 
   const TX_STATES = {
     OFF: ["neutral", "Vypnutý"], STARTING: ["warning", "Štartuje"], RUN: ["good", "Beží"],
@@ -65,6 +78,32 @@
     OFF: ["neutral", "Uvoľnený"], FAULT: ["critical", "Porucha"],
   };
   const EVENT_SEV = { info: "info", good: "good", warn: "warning", critical: "critical" };
+
+  // zosilnenia, ktore sa daju menit z dashboardu (kluce ako v TOML)
+  const GAINS = {
+    1: {
+      section: "[speed_pi]", file: "config/board1.toml",
+      help: "PI regulátor rýchlosti motora 1 (výstup napätie Vq). Väčšie Kp = rýchlejšia reakcia, Ki odstráni trvalú odchýlku.",
+      rows: [
+        { k: "kp_v_per_rpm", lbl: "Kp", unit: "V / (ot/min)", title: "Proporcionálne zosilnenie: napätie na 1 ot/min odchýlky rýchlosti" },
+        { k: "ki_v_per_rpm_s", lbl: "Ki", unit: "V / (ot/min · s)", title: "Integračné zosilnenie: dotiahne trvalú odchýlku rýchlosti" },
+        { k: "kff_v_per_rpm", lbl: "Kff", unit: "V / (ot/min)", title: "Dopredná väzba: napätie potrebné pre žiadanú rýchlosť" },
+        { k: "kfc_v", lbl: "Trenie", unit: "V", title: "Kompenzácia suchého trenia v smere otáčania" },
+      ],
+    },
+    2: {
+      section: "[receiver.voltage_pd]", file: "config/board2.toml",
+      help: "PD regulátor polohy motora 2 (sleduje motor 1). Kp, Kd a Ki prejdú kontrolou stability, nestabilné hodnoty doska 2 odmietne.",
+      rows: [
+        { k: "kp_v_per_deg", lbl: "Kp", unit: "V / °", title: "Napätie na 1° odchýlky polohy" },
+        { k: "kd_v_per_dps", lbl: "Kd", unit: "V / (°/s)", title: "Tlmenie: napätie na rozdiel rýchlostí motorov" },
+        { k: "ki_v_per_deg_s", lbl: "Ki", unit: "V / (° · s)", title: "Integračné zosilnenie: dotiahne trvalú odchýlku polohy" },
+        { k: "kff_v_per_dps", lbl: "Kff", unit: "V / (°/s)", title: "Dopredná väzba na rýchlosť motora 1" },
+        { k: "kaff_v_per_dps2", lbl: "Kaff", unit: "V / (°/s²)", title: "Dopredná väzba na zrýchlenie (rampy žiadanej rýchlosti)" },
+        { k: "kfc_v", lbl: "Trenie", unit: "V", title: "Kompenzácia suchého trenia v smere otáčania" },
+      ],
+    },
+  };
 
   // ikony: konstantne SVG, farba cez triedu (currentColor)
   const ICONS = {
@@ -86,95 +125,118 @@
     s.textContent = text;
     return s;
   }
+  function valueWithUnit(el, text, unit) {
+    el.replaceChildren(document.createTextNode(text), span("u", unit));
+  }
 
-  // ---------- zdroje dat ----------
-  class Ring {
-    constructor(seconds, hz) {
-      this.n = Math.ceil(seconds * hz);
+  // ---------- data ----------
+  // Linearny buffer (suvisle polia, aby sa dalo kreslit bez modula); ked sa zaplni, starsia polovica sa zahodi.
+  class Buf {
+    constructor(hz) {
+      this.hz = hz;
       this.dt = 1 / hz;
-      this.T = new Float64Array(this.n);
+      this.cap = Math.ceil(KEEP_S * hz);
+      this.T = new Float64Array(2 * this.cap);
       this.C = {};
-      for (const c of COLS) this.C[c] = new Float32Array(this.n);
-      this.clear();
+      for (const c of COLS) this.C[c] = new Float32Array(2 * this.cap);
+      this.count = 0;
+      this.epoch = 0;
     }
-    clear() { this.start = 0; this.count = 0; }
-    t(i) { return this.T[(this.start + i) % this.n]; }
-    v(c, i) { return this.C[c][(this.start + i) % this.n]; }
-    get lastT() { return this.count ? this.t(this.count - 1) : NaN; }
-    push(chunk) {
-      const m = chunk.t.length;
-      for (let j = 0; j < m; j++) {
-        const t = chunk.t[j];
-        if (this.count && t < this.lastT - 0.5) this.clear();     // server zacal novy cas
-        let pos;
-        if (this.count < this.n) { pos = (this.start + this.count) % this.n; this.count++; }
-        else { pos = this.start; this.start = (this.start + 1) % this.n; }
-        this.T[pos] = t;
-        for (const c of COLS) {
-          const v = chunk[c][j];
-          this.C[c][pos] = v == null ? NaN : v;
-        }
+    clear() { this.count = 0; this.epoch++; }
+    get lastT() { return this.count ? this.T[this.count - 1] : NaN; }
+    append(t0, dk, cols, n) {
+      if (this.count && t0 < this.lastT - 0.5) this.clear();      // server zacal novy cas
+      if (this.count + n > 2 * this.cap) {
+        const shift = this.count + n - this.cap;
+        this.T.copyWithin(0, shift, this.count);
+        for (const c of COLS) this.C[c].copyWithin(0, shift, this.count);
+        this.count -= shift;
       }
+      const base = this.count;
+      for (let j = 0; j < n; j++) this.T[base + j] = t0 + dk[j] * this.dt;
+      for (const c of COLS) this.C[c].set(cols[c], base);
+      this.count += n;
+      return base;
     }
-    snapshot() {
-      const T = new Float64Array(this.count);
+    slice(i0, i1) {
       const C = {};
-      for (const c of COLS) C[c] = new Float32Array(this.count);
-      for (let i = 0; i < this.count; i++) {
-        T[i] = this.t(i);
-        for (const c of COLS) C[c][i] = this.v(c, i);
-      }
-      return new ArraySrc(T, C, this.dt);
+      for (const c of COLS) C[c] = this.C[c].slice(i0, i1);
+      return new Src(this.T.slice(i0, i1), C, this.dt);
     }
   }
-  class ArraySrc {
+  class Src {
     constructor(T, C, dt) { this.T = T; this.C = C; this.dt = dt; this.count = T.length; }
-    t(i) { return this.T[i]; }
-    v(c, i) { return this.C[c][i]; }
     get lastT() { return this.count ? this.T[this.count - 1] : NaN; }
-    static fromCapture(cap) {
-      const n = cap.t.length;
-      const T = Float64Array.from(cap.t);
-      const C = {};
-      for (const c of COLS) {
-        const a = new Float32Array(n);
-        const src = cap[c];
-        for (let i = 0; i < n; i++) a[i] = src[i] == null ? NaN : src[i];
-        C[c] = a;
-      }
-      return new ArraySrc(T, C, 1 / (cap.sample_hz || 2000));
-    }
   }
   function lowerBound(src, t) {
     let lo = 0, hi = src.count;
+    const T = src.T;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (src.t(mid) < t) lo = mid + 1; else hi = mid;
+      if (T[mid] < t) lo = mid + 1; else hi = mid;
     }
     return lo;
   }
+  function b64bytes(s) {
+    const bin = atob(s);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return u8.buffer;
+  }
+
+  // centrovany klzavy priemer (bez casoveho posunu), NaN sa preskakuju
+  const scratch = new Map();
+  function scratchArr(name, Type, n) {
+    let a = scratch.get(name);
+    if (!a || a.length < n || !(a instanceof Type)) { a = new Type(Math.max(n, 1024)); scratch.set(name, a); }
+    return a;
+  }
+  function movAvg(a, W, out) {
+    const n = a.length, h = W >> 1;
+    const ps = scratchArr("ps", Float64Array, n + 1), pc = scratchArr("pc", Int32Array, n + 1);
+    ps[0] = 0; pc[0] = 0;
+    for (let i = 0; i < n; i++) {
+      const v = a[i];
+      const ok = v === v;
+      ps[i + 1] = ps[i] + (ok ? v : 0);
+      pc[i + 1] = pc[i] + (ok ? 1 : 0);
+    }
+    for (let i = 0; i < n; i++) {
+      if (a[i] !== a[i]) { out[i] = NaN; continue; }
+      const lo = i - h < 0 ? 0 : i - h, hi = i + h + 1 > n ? n : i + h + 1;
+      const c = pc[hi] - pc[lo];
+      out[i] = c ? (ps[hi] - ps[lo]) / c : NaN;
+    }
+    return out;
+  }
+  const oddWin = (ms, hz) => Math.max(1, Math.round((ms / 1000) * hz)) | 1;
 
   // ---------- stav ----------
-  const live = new Ring(LIVE_SECONDS, LIVE_HZ);
+  let live = null;
   const S = {
-    mode: "live",            // live | hold | capture
-    span: 10,
-    view: null,              // {t0, t1} pre hold/capture
-    full: null,              // povodne okno pre dvojklik
-    src: live,
-    enabled: Object.fromEntries(COLS.map((c) => [c, true])),
+    mode: "live",            // live | hold | step
+    span: 1,
+    view: null,              // {t0, t1} pre hold/step
+    full: null,
+    ref: 0,                  // cas "0" na osi v hold/step
+    src: null,
+    enabled: Object.fromEntries(Object.keys(CH).map((c) => [c, true])),
+    smoothMs: 10,
+    eunit: "deg",
+    timing: "lat",
     status: null,
     connected: false,
     lastArrival: 0,
-    armed: false,
-    lastWref: NaN,
-    pendingTrig: null,
-    trig: null,
-    trigText: "",
+    g: 1,
+    det: { prev: NaN, start: null, v0: NaN, lastChange: 0, lastValid: -Infinity },
+    lastStep: null,
+    shownStep: null,
+    cursors: [],
     hoverX: null,
     drag: null,
     dirty: true,
-    stats: null,
+    tuneBoard: 1,
+    tuneDirty: { 1: {}, 2: {} },
   };
   let colors = {};
   function readColors() {
@@ -182,10 +244,46 @@
     const g = (n) => cs.getPropertyValue(n).trim();
     colors = {
       surface: g("--surface"), grid: g("--grid"), axis: g("--axis"), text: g("--text"),
-      text2: g("--text-2"), text3: g("--text-3"), warning: g("--warning"),
+      text2: g("--text-2"), text3: g("--text-3"), wash: g("--neutral-wash"),
     };
     for (const c of Object.values(CH)) if (c.color) c.stroke = g(c.color);
     S.dirty = true;
+  }
+
+  // ---------- data pre jeden snimok ----------
+  // Vypocita zobrazene hodnoty (surove, vyhladene alebo odvodene) pre rozsah okna s okrajom na vyhladenie.
+  function frameData(src, t0, t1) {
+    const hz = 1 / src.dt;
+    const W = S.smoothMs > 0 ? oddWin(S.smoothMs, hz) : 1;
+    const Wdiv = oddWin(Math.max(S.smoothMs, 10), hz);      // rychlost na prepocet uhla na cas: vzdy aspon 10 ms
+    const pad = Math.max(W, Wdiv) + 2;
+    const i0 = Math.max(0, lowerBound(src, t0) - pad);
+    const i1 = Math.min(src.count, lowerBound(src, t1) + pad);
+    const n = Math.max(0, i1 - i0);
+    const cache = new Map();
+    const fd = {
+      src, i0, i1, n, T: src.T.subarray(i0, i1),
+      v0: Math.max(0, lowerBound(src, t0) - 1) - i0, v1: Math.min(src.count, lowerBound(src, t1) + 1) - i0,
+      get(c) {
+        let a = cache.get(c);
+        if (a) return a;
+        if (c === "ems") {
+          const e = fd.get("e");
+          const w = movAvg(src.C.w1.subarray(i0, i1), Wdiv, scratchArr("w1div", Float32Array, n).subarray(0, n));
+          a = scratchArr("ems", Float32Array, n).subarray(0, n);
+          const k = S.g * 0.006;                               // ot/min -> stupne za ms
+          for (let i = 0; i < n; i++) a[i] = Math.abs(w[i]) >= MIN_RPM_MS ? e[i] / (k * w[i]) : NaN;
+        } else {
+          const raw = src.C[c].subarray(i0, i1);
+          a = CH[c].smooth && W > 1 ? movAvg(raw, W, scratchArr("sm_" + c, Float32Array, n).subarray(0, n)) : raw;
+        }
+        cache.set(c, a);
+        return a;
+      },
+    };
+    fd.v0 = Math.max(0, fd.v0);
+    fd.v1 = Math.min(n, fd.v1);
+    return fd;
   }
 
   // ---------- panely (canvas) ----------
@@ -195,7 +293,7 @@
     const canvas = el.querySelector("canvas");
     return { ...p, el, canvas, ctx: canvas.getContext("2d"), w: 0, h: 0, disp: null };
   });
-  const M = { L: 58, R: 12, T: 6, B: 6, BX: 24 };
+  const M = { L: 60, R: 14, T: 6, B: 6, BX: 24 };
   function resize() {
     for (const p of panes) {
       const r = p.canvas.getBoundingClientRect();
@@ -208,43 +306,37 @@
   }
   new ResizeObserver(resize).observe($("panes"));
 
-  function niceStep(raw) {
-    if (!(raw > 0)) return 1;
-    const p = 10 ** Math.floor(Math.log10(raw));
-    const n = raw / p;
-    return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
-  }
-
   function currentWindow(now) {
     if (S.mode === "live") {
-      const last = live.lastT;
-      if (!Number.isFinite(last)) return null;
-      const lead = Math.min((now - S.lastArrival) / 1000, 0.1);
-      const t1 = last + Math.max(0, lead);
-      return { t0: t1 - S.span, t1, ref: t1 };
+      if (!live || !live.count) return null;
+      const lead = Math.min((now - S.lastArrival) / 1000, 0.06);
+      const t1 = live.lastT + Math.max(0, lead);
+      return { t0: t1 - S.span, t1, ref: live.lastT };
     }
     if (!S.view) return null;
-    const ref = S.trig != null ? S.trig : S.full ? S.full.t1 : S.view.t1;
-    return { t0: S.view.t0, t1: S.view.t1, ref };
+    return { t0: S.view.t0, t1: S.view.t1, ref: S.ref };
   }
 
-  function targetRange(p, src, i0, i1) {
+  function targetRange(p, fd) {
     let lo = Infinity, hi = -Infinity;
-    for (const c of p.series) {
+    for (const c of p.series()) {
       if (!S.enabled[c]) continue;
-      for (let i = i0; i < i1; i++) {
-        const v = src.v(c, i);
+      const a = fd.get(c);
+      for (let i = fd.v0; i < fd.v1; i++) {
+        const v = a[i];
         if (v < lo) lo = v;
         if (v > hi) hi = v;
       }
     }
     if (!Number.isFinite(lo)) return null;
+    const sym = p.symmetric || (p.sym && p.sym());
     if (p.zero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
-    if (p.symmetric) { const a = Math.max(Math.abs(lo), Math.abs(hi)); lo = -a; hi = a; }
-    if (hi - lo < p.minSpan) {
-      const c = p.symmetric ? 0 : (hi + lo) / 2;
-      lo = c - p.minSpan / 2; hi = c + p.minSpan / 2;
-      if (p.zero && !p.symmetric && lo < 0 && (hi + lo) / 2 >= 0) { hi -= lo; lo = 0; }
+    if (sym) { const a = Math.max(Math.abs(lo), Math.abs(hi)); lo = -a; hi = a; }
+    const ms = p.minSpan();
+    if (hi - lo < ms) {
+      const c = sym ? 0 : (hi + lo) / 2;
+      lo = c - ms / 2; hi = c + ms / 2;
+      if (p.zero && !sym && lo < 0 && (hi + lo) / 2 >= 0) { hi -= lo; lo = 0; }
     }
     const pad = (hi - lo) * 0.08;
     return { lo: lo - pad, hi: hi + pad };
@@ -258,20 +350,22 @@
     p.disp.hi = tr.hi > p.disp.hi ? tr.hi : p.disp.hi + (tr.hi - p.disp.hi) * k;
   }
 
-  function drawSeries(ctx, src, c, i0, i1, xOf, yOf, pw) {
+  function drawSeries(ctx, fd, c, xOf, yOf, pw) {
     const ch = CH[c];
+    const a = fd.get(c), T = fd.T;
     ctx.strokeStyle = ch.stroke;
     ctx.lineWidth = ch.width;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
     ctx.beginPath();
-    const gap = src.dt * 4.5;
+    const gap = fd.src.dt * 4.5;
     let pen = false;
     let prevT = -Infinity;
+    const i0 = fd.v0, i1 = fd.v1;
     if (i1 - i0 <= pw * 2) {
       for (let i = i0; i < i1; i++) {
-        const t = src.t(i), v = src.v(c, i);
-        if (!Number.isFinite(v)) { pen = false; prevT = t; continue; }
+        const t = T[i], v = a[i];
+        if (v !== v) { pen = false; prevT = t; continue; }
         if (t - prevT > gap) pen = false;
         const x = xOf(t), y = yOf(v);
         if (pen) ctx.lineTo(x, y); else ctx.moveTo(x, y);
@@ -279,7 +373,7 @@
         prevT = t;
       }
     } else {
-      // vela bodov na pixel: min/max kazdeho stlpca pixelov (zachova spicky ako osciloskop)
+      // vela vzoriek na pixel: min/max kazdeho stlpca pixelov (spicky ostanu viditelne ako na osciloskope)
       let col = null, mn = 0, mx = 0, first = 0, last = 0;
       const flush = () => {
         if (col === null) return;
@@ -292,10 +386,10 @@
         col = null;
       };
       for (let i = i0; i < i1; i++) {
-        const t = src.t(i), v = src.v(c, i);
-        if (!Number.isFinite(v) || t - prevT > gap) { flush(); pen = false; }
+        const t = T[i], v = a[i];
+        if (v !== v || t - prevT > gap) { flush(); pen = false; }
         prevT = t;
-        if (!Number.isFinite(v)) continue;
+        if (v !== v) continue;
         const x = Math.floor(xOf(t));
         if (x !== col) { flush(); col = x; mn = mx = first = last = v; }
         else { if (v < mn) mn = v; if (v > mx) mx = v; last = v; }
@@ -306,14 +400,31 @@
   }
 
   function nearestIndex(src, t) {
-    if (!src.count) return -1;
+    if (!src || !src.count) return -1;
     let i = lowerBound(src, t);
     if (i >= src.count) i = src.count - 1;
-    if (i > 0 && Math.abs(src.t(i - 1) - t) < Math.abs(src.t(i) - t)) i--;
-    return Math.abs(src.t(i) - t) <= src.dt * 3 ? i : -1;
+    if (i > 0 && Math.abs(src.T[i - 1] - t) < Math.abs(src.T[i] - t)) i--;
+    return Math.abs(src.T[i] - t) <= src.dt * 3 ? i : -1;
   }
 
-  function drawPane(p, win, isLast, dt) {
+  // casova os: v ms pri okne do 2,5 s, inak v s; 0 = najnovsia vzorka (zivy), zaciatok zmeny alebo zastavenie
+  function timeAxis(win, pw) {
+    const span = win.t1 - win.t0;
+    const ms = span <= 2.5;
+    const step = niceStep(span / Math.max(2, pw / 95));
+    return { ms, step, d: decimalsOf(ms ? step * 1000 : step) };
+  }
+  function timeLabel(rel, ax) {
+    if (Math.abs(rel) < ax.step * 1e-6) return S.mode === "step" ? "0 · zmena" : "0";
+    return ax.ms ? fmt(rel * 1000, ax.d) + " ms" : fmt(rel, ax.d) + " s";
+  }
+  function relLabel(rel) {
+    const a = Math.abs(rel);
+    if (a < 2.5) return fmtSigned(rel * 1000, a < 0.1 ? 2 : 1) + " ms";
+    return fmtSigned(rel, 3) + " s";
+  }
+
+  function drawPane(p, win, fd, isLast, dt) {
     const ctx = p.ctx;
     const r = dpr();
     ctx.setTransform(r, 0, 0, r, 0, 0);
@@ -323,15 +434,14 @@
     if (pw < 20 || ph < 12) return;
     ctx.fillStyle = colors.surface;
     ctx.fillRect(M.L, M.T, pw, ph);
-    if (!win) return;
-    const src = S.src;
+    p.plot = { pw, ph };
+    if (!win || !fd || !fd.n) return;
     const { t0, t1 } = win;
     const xOf = (t) => M.L + ((t - t0) / (t1 - t0)) * pw;
-    const i0 = Math.max(0, lowerBound(src, t0) - 1);
-    const i1 = Math.min(src.count, lowerBound(src, t1) + 1);
-    updateDisp(p, targetRange(p, src, i0, i1), dt);
+    updateDisp(p, targetRange(p, fd), dt);
     const { lo, hi } = p.disp;
     const yOf = (v) => M.T + ((hi - v) / (hi - lo)) * ph;
+    p.plot = { pw, ph, xOf, yOf, lo, hi };
 
     ctx.font = "11px system-ui, 'Segoe UI', sans-serif";
     ctx.lineWidth = 1;
@@ -347,21 +457,19 @@
       ctx.fillStyle = colors.text2;
       ctx.fillText(fmt(v, yd), M.L - 8, y);
     }
-    // mriezka X (casove znacky relativne k ref: v zivom obraze k "teraz")
-    const xstep = niceStep((t1 - t0) / Math.max(2, pw / 110));
-    const xd = decimalsOf(xstep);
+    // mriezka X
+    const ax = timeAxis(win, pw);
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    const k0 = Math.ceil((t0 - win.ref) / xstep - 1e-9), k1 = Math.floor((t1 - win.ref) / xstep + 1e-9);
+    const k0 = Math.ceil((t0 - win.ref) / ax.step - 1e-9), k1 = Math.floor((t1 - win.ref) / ax.step + 1e-9);
     for (let k = k0; k <= k1; k++) {
-      const t = win.ref + k * xstep;
+      const t = win.ref + k * ax.step;
       const x = Math.round(xOf(t)) + 0.5;
-      ctx.strokeStyle = colors.grid;
+      ctx.strokeStyle = k === 0 && S.mode === "step" ? colors.axis : colors.grid;
       ctx.beginPath(); ctx.moveTo(x, M.T); ctx.lineTo(x, M.T + ph); ctx.stroke();
       if (isLast) {
         ctx.fillStyle = colors.text2;
-        const lbl = k === 0 ? (S.mode === "live" ? "teraz" : S.trig != null ? "zmena" : "0 s") : fmt(k * xstep, xd) + " s";
-        ctx.fillText(lbl, Math.min(Math.max(x, M.L + 16), M.L + pw - 16), M.T + ph + 6);
+        ctx.fillText(timeLabel(k * ax.step, ax), Math.min(Math.max(x, M.L + 22), M.L + pw - 22), M.T + ph + 6);
       }
     }
 
@@ -369,32 +477,60 @@
     ctx.beginPath();
     ctx.rect(M.L, M.T, pw, ph);
     ctx.clip();
-    if (S.trig != null && S.mode !== "live") {
-      const x = Math.round(xOf(S.trig)) + 0.5;
-      ctx.strokeStyle = colors.text2;
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([6, 4]);
+    // pasmo rozlisenia snimaca polohy (cele stupne) v grafe odchylky
+    if (p.id === "err" && S.eunit === "deg") {
+      ctx.fillStyle = colors.wash;
+      const ya = yOf(0.5), yb = yOf(-0.5);
+      ctx.fillRect(M.L, ya, pw, yb - ya);
+    }
+    const st = S.mode === "step" ? S.shownStep : null;
+    if (st && p.id === "speed") drawStepMarks(ctx, st, xOf, yOf, pw);
+    for (const c of p.series()) if (S.enabled[c]) drawSeries(ctx, fd, c, xOf, yOf, pw);
+    if (st && p.id === "speed") drawStepDots(ctx, st, xOf, yOf);
+    // kurzory A/B
+    S.cursors.forEach((tc, i) => {
+      const x = Math.round(xOf(tc)) + 0.5;
+      ctx.strokeStyle = colors.text;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
       ctx.beginPath(); ctx.moveTo(x, M.T); ctx.lineTo(x, M.T + ph); ctx.stroke();
       ctx.setLineDash([]);
-    }
-    for (const c of p.series) if (S.enabled[c]) drawSeries(ctx, src, c, i0, i1, xOf, yOf, pw);
+      if (p.id === "speed") {
+        ctx.fillStyle = colors.text;
+        ctx.fillRect(x - 8, M.T, 16, 15);
+        ctx.fillStyle = colors.surface;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        ctx.font = "600 11px system-ui, 'Segoe UI', sans-serif";
+        ctx.fillText(i ? "B" : "A", x, M.T + 2);
+        ctx.font = "11px system-ui, 'Segoe UI', sans-serif";
+      }
+    });
     ctx.restore();
 
-    // kurzor
+    if (p.id === "err" && S.eunit === "deg") {
+      ctx.fillStyle = colors.text3;
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      ctx.fillText("±0,5° rozlíšenie snímača", M.L + pw - 6, Math.max(M.T + 12, yOf(0.5) - 2));
+    }
+
+    // kurzor mysi
     if (S.hoverX != null && S.hoverX >= M.L && S.hoverX <= M.L + pw) {
       const x = Math.round(S.hoverX) + 0.5;
       ctx.strokeStyle = colors.text3;
       ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(x, M.T); ctx.lineTo(x, M.T + ph); ctx.stroke();
       const t = t0 + ((S.hoverX - M.L) / pw) * (t1 - t0);
-      const i = nearestIndex(src, t);
-      if (i >= 0) {
-        for (const c of p.series) {
+      const i = nearestIndex(fd.src, t);
+      const j = i - fd.i0;
+      if (i >= 0 && j >= 0 && j < fd.n) {
+        for (const c of p.series()) {
           if (!S.enabled[c]) continue;
-          const v = src.v(c, i);
+          const v = fd.get(c)[j];
           if (!Number.isFinite(v) || v < lo || v > hi) continue;
           ctx.beginPath();
-          ctx.arc(xOf(src.t(i)), yOf(v), 4, 0, Math.PI * 2);
+          ctx.arc(xOf(fd.T[j]), yOf(v), 4, 0, Math.PI * 2);
           ctx.fillStyle = CH[c].stroke;
           ctx.strokeStyle = colors.surface;
           ctx.lineWidth = 2;
@@ -402,46 +538,89 @@
         }
       }
     }
-    if (isLast) p.plot = { pw, xOf };
+  }
+
+  // znacky odozvy na zmenu: 50 % uroven, pasmo ustalenia a body prechodu 50 %
+  function drawStepMarks(ctx, st, xOf, yOf, pw) {
+    const r = st.res;
+    const band = r.band;
+    const yA = yOf(st.v1 + band), yB = yOf(st.v1 - band);
+    ctx.fillStyle = colors.wash;
+    ctx.fillRect(M.L, Math.min(yA, yB), pw, Math.abs(yB - yA));
+    const y50 = Math.round(yOf(st.v0 + 0.5 * (st.v1 - st.v0))) + 0.5;
+    ctx.strokeStyle = colors.axis;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath(); ctx.moveTo(M.L, y50); ctx.lineTo(M.L + pw, y50); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  function drawStepDots(ctx, st, xOf, yOf) {
+    const r = st.res;
+    const y50 = yOf(st.v0 + 0.5 * (st.v1 - st.v0));
+    const pts = [["wref", r.ref.t50], ["w1", r.m1.t50], ["w2", r.m2.t50]];
+    for (const [c, t] of pts) {
+      if (!Number.isFinite(t) || !S.enabled[c]) continue;
+      const x = xOf(st.start + t);
+      ctx.beginPath();
+      ctx.arc(x, y50, 5, 0, Math.PI * 2);
+      ctx.fillStyle = CH[c].stroke;
+      ctx.strokeStyle = colors.surface;
+      ctx.lineWidth = 2;
+      ctx.fill(); ctx.stroke();
+    }
+    // popis: o kolko motory prekrocili 50 % neskor nez ziadana
+    ctx.font = "12px system-ui, 'Segoe UI', sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    let x = M.L + 8;
+    const y = M.T + 6;
+    const parts = [["", "50 % zmeny za žiadanou:  "], ["w1", "motor 1 " + fmtSigned(r.m1.lag * 1000, 1) + " ms"],
+      ["", "   "], ["w2", "motor 2 " + fmtSigned(r.m2.lag * 1000, 1) + " ms"]];
+    const wTot = parts.reduce((s, [, t]) => s + ctx.measureText(t).width + 0, 0) + 30;
+    ctx.fillStyle = colors.surface;
+    ctx.globalAlpha = 0.85;
+    ctx.fillRect(x - 6, y - 3, wTot, 20);
+    ctx.globalAlpha = 1;
+    for (const [c, t] of parts) {
+      if (c) {
+        ctx.fillStyle = CH[c].stroke;
+        ctx.fillRect(x, y + 6, 10, 2);
+        x += 14;
+      }
+      ctx.fillStyle = c ? colors.text : colors.text2;
+      ctx.fillText(t, x, y);
+      x += ctx.measureText(t).width;
+    }
   }
 
   // ---------- tooltip ----------
   const tooltip = $("tooltip");
-  function updateTooltip(win) {
-    const last = panes[panes.length - 1];
-    if (S.hoverX == null || !win || !last.plot) { tooltip.hidden = true; return; }
-    const pw = last.plot.pw;
+  function updateTooltip(win, fd) {
+    const first = panes[0];
+    if (S.hoverX == null || !win || !fd || !first.plot) { tooltip.hidden = true; return; }
+    const pw = first.plot.pw;
     if (S.hoverX < M.L || S.hoverX > M.L + pw) { tooltip.hidden = true; return; }
     const t = win.t0 + ((S.hoverX - M.L) / pw) * (win.t1 - win.t0);
-    const i = nearestIndex(S.src, t);
-    if (i < 0) { tooltip.hidden = true; return; }
+    const i = nearestIndex(fd.src, t);
+    const j = i - fd.i0;
+    if (i < 0 || j < 0 || j >= fd.n) { tooltip.hidden = true; return; }
     const rows = [];
-    const head = span("tt-time", "");
-    const rel = S.src.t(i) - win.ref;
-    head.textContent = (S.mode === "live" ? "pred " + fmt(-rel, 3) + " s" :
-      (S.trig != null ? "od zmeny " : "") + fmt(rel, 4) + " s");
-    rows.push(head);
-    PANES.forEach((p, pi) => {
-      if (pi) { const sep = document.createElement("div"); sep.className = "tt-sep"; rows.push(sep); }
-      for (const c of p.series) {
+    const rel = fd.T[j] - win.ref;
+    rows.push(span("tt-time", relLabel(rel) + (S.mode === "step" ? " od zmeny" : S.mode === "live" ? " (0 = najnovšia vzorka)" : "")));
+    const groups = [["wref", "w1", "w2"], ["e", "ems"], [S.timing], ["u1", "u2"]];
+    groups.forEach((g, gi) => {
+      if (gi) { const sep = document.createElement("div"); sep.className = "tt-sep"; rows.push(sep); }
+      for (const c of g) {
         const row = document.createElement("div");
         row.className = "tt-row";
         const key = document.createElement("i");
         key.className = "key " + CH[c].key;
-        const v = S.src.v(c, i);
         const b = document.createElement("b");
-        b.textContent = fmt(v, CH[c].d) + " " + CH[c].unit;
+        b.textContent = fmt(fd.get(c)[j], CH[c].d) + " " + CH[c].unit;
         row.append(key, span("lbl", CH[c].name), b);
         rows.push(row);
       }
     });
-    const lat = S.src.v("lat", i);
-    const row = document.createElement("div");
-    row.className = "tt-row";
-    const b = document.createElement("b");
-    b.textContent = fmt(lat, 3) + " ms";
-    row.append(document.createElement("i"), span("lbl", CH.lat.name), b);
-    rows.push(row);
     tooltip.replaceChildren(...rows);
     tooltip.hidden = false;
     const host = $("panes").getBoundingClientRect();
@@ -454,88 +633,243 @@
     tooltip.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
   }
 
-  // ---------- statistika okna ----------
-  function computeStats(win) {
-    if (!win) return null;
-    const src = S.src;
-    const i0 = lowerBound(src, win.t0), i1 = lowerBound(src, win.t1);
-    const out = {};
-    for (const c of TABLE_ROWS) {
-      let n = 0, sum = 0, sq = 0, mn = Infinity, mx = -Infinity, last = NaN;
-      const lat = c === "lat" ? [] : null;
-      for (let i = i0; i < i1; i++) {
-        const v = src.v(c, i);
-        if (!Number.isFinite(v)) continue;
-        n++; sum += v; sq += v * v; last = v;
-        if (v < mn) mn = v;
-        if (v > mx) mx = v;
-        if (lat) lat.push(v);
-      }
-      const s = { n, last, mean: n ? sum / n : NaN, rms: n ? Math.sqrt(sq / n) : NaN, min: n ? mn : NaN, max: n ? mx : NaN };
-      if (lat && lat.length) {
-        lat.sort((a, b) => a - b);
-        s.p50 = lat[Math.floor(0.5 * (lat.length - 1))];
-        s.p99 = lat[Math.floor(0.99 * (lat.length - 1))];
-      }
-      out[c] = s;
+  // ---------- statistiky synchronizacie ----------
+  function statsWindow() {
+    if (S.mode === "live") {
+      if (!live || !live.count) return null;
+      const span = Math.max(S.span, STATS_MIN_S);
+      return { src: live, t0: live.lastT - span, t1: live.lastT + 1e-9, label: "posledné " + (span >= 1 ? fmt(span, 0) + " s" : fmt(span * 1000, 0) + " ms") };
     }
-    return out;
+    if (!S.view || !S.src) return null;
+    const span = S.view.t1 - S.view.t0;
+    return { src: S.src, t0: S.view.t0, t1: S.view.t1, label: "zobrazené okno " + (span < 2.5 ? fmt(span * 1000, 0) + " ms" : fmt(span, 1) + " s") };
+  }
+
+  function computeStats(w) {
+    const src = w.src;
+    const i0 = lowerBound(src, w.t0), i1 = lowerBound(src, w.t1);
+    const n = i1 - i0;
+    if (n <= 0) return null;
+    const hz = 1 / src.dt;
+    const e = src.C.e.subarray(i0, i1);
+    const w1 = movAvg(src.C.w1.subarray(i0, i1), oddWin(10, hz), scratchArr("st_w1", Float32Array, n).subarray(0, n));
+    const k = S.g * 0.006;
+    let en = 0, esq = 0, emax = 0, esum = 0, mn = 0, msum = 0, mmax = 0, wabs = 0;
+    for (let i = 0; i < n; i++) {
+      const v = e[i];
+      if (v !== v) continue;
+      en++; esq += v * v; esum += v;
+      if (Math.abs(v) > emax) emax = Math.abs(v);
+      const w = w1[i];
+      if (Math.abs(w) >= MIN_RPM_MS) {
+        const m = v / (k * w);
+        mn++; msum += m; wabs += Math.abs(w);
+        if (Math.abs(m) > mmax) mmax = Math.abs(m);
+      }
+    }
+    const lat = [];
+    const L = src.C.lat, SK = src.C.skew;
+    let sn = 0, ssq = 0, smax = 0;
+    for (let i = i0; i < i1; i++) {
+      const l = L[i];
+      if (l === l && (i === i0 || l !== L[i - 1])) lat.push(l);          // jedna hodnota na paket
+      const s = SK[i];
+      if (s === s) { sn++; ssq += s * s; if (Math.abs(s) > smax) smax = Math.abs(s); }
+    }
+    lat.sort((a, b) => a - b);
+    const q = (p) => lat[Math.min(lat.length - 1, Math.floor(p * (lat.length - 1) + 0.5))];
+    return {
+      en, erms: en ? Math.sqrt(esq / en) : NaN, emax, emean: en ? esum / en : NaN,
+      mn, mmean: mn ? msum / mn : NaN, mmax, wmean: mn ? wabs / mn : NaN,
+      latN: lat.length, lat50: lat.length ? q(0.5) : NaN, lat99: lat.length ? q(0.99) : NaN, latMax: lat.length ? lat[lat.length - 1] : NaN,
+      sn, srms: sn ? Math.sqrt(ssq / sn) : NaN, smax,
+    };
   }
 
   function renderStats() {
-    const win = currentWindow(performance.now());
-    const st = computeStats(win);
-    S.stats = st;
-    const winSpan = win ? win.t1 - win.t0 : S.span;
-    $("measWin").textContent = (S.mode === "live" ? "posledných " : "zobrazené okno ") + fmt(winSpan, winSpan < 1 ? 2 : 1) + " s";
-    const body = $("measBody");
-    const rows = TABLE_ROWS.map((c) => {
-      const s = st ? st[c] : null;
-      const tr = document.createElement("tr");
-      const name = document.createElement("td");
-      if (CH[c].key) { const k = document.createElement("i"); k.className = "key " + CH[c].key; name.append(k); }
-      else { const k = document.createElement("i"); k.className = "key"; k.style.visibility = "hidden"; name.append(k); }
-      name.append(span("", CH[c].short + " "), span("unit", CH[c].unit));
-      tr.append(name);
-      for (const f of ["last", "mean", "min", "max"]) {
-        const td = document.createElement("td");
-        td.textContent = s ? fmtc(s[f], CH[c].dt) : "–";
-        tr.append(td);
-      }
-      return tr;
-    });
-    body.replaceChildren(...rows);
-
-    const e = st && st.e;
-    if (e && e.n > 10) {
-      $("heroErr").replaceChildren(document.createTextNode(fmt(e.rms, 2)), span("u", "°"));
-      $("heroErrSub").textContent = `max |e| ${fmt(Math.max(Math.abs(e.min), Math.abs(e.max)), 2)}° · priemer ${fmt(e.mean, 2)}°`;
+    const w = statsWindow();
+    const st = w ? computeStats(w) : null;
+    $("measWin").textContent = w ? w.label : "–";
+    if (st && st.en > 20) {
+      valueWithUnit($("heroErr"), fmt(st.erms, 2), "°");
+      $("heroErrSub").textContent = st.mn > 20
+        ? `≈ ${fmtMs(st.erms / (0.006 * st.wmean))} pri ${fmt(st.wmean, 0)} ot/min · surové vzorky 2 kHz`
+        : "surové vzorky 2 kHz · motory stoja";
+      $("hdrErr").textContent = fmt(st.erms, 2) + "°";
+      valueWithUnit($("kMax"), fmt(st.emax, 2), "°");
+      $("kMaxSub").textContent = st.mn > 20 ? `≈ ${fmtMs(st.mmax)}` : "\u00a0";
     } else {
       $("heroErr").replaceChildren(span("none", "–"));
       $("heroErrSub").textContent = "Doska 2 práve nesleduje motor 1";
+      $("hdrErr").textContent = "–";
+      $("kMax").textContent = "–";
+      $("kMaxSub").textContent = "\u00a0";
     }
-    const lat = st && st.lat;
-    const sk = st && st.skew;
-    $("nLat").textContent = lat && lat.n ? `${fmt(lat.p50, 3)} / ${fmt(lat.p99, 3)} ms` : "–";
-    $("nLatMax").textContent = lat && lat.n ? `${fmt(lat.max, 3)} ms` : "–";
-    $("nSkew").textContent = sk && sk.n ? `${fmt(sk.rms, 1)} / ${fmt(Math.max(Math.abs(sk.min), Math.abs(sk.max)), 1)} µs` : "–";
-    $("hdrLat").textContent = lat && lat.n ? `${fmt(lat.p50, 3)} ms` : "–";
-    $("hdrSkew").textContent = sk && sk.n ? `${fmt(sk.rms, 1)} µs` : "–";
+    if (st && st.mn > 20) {
+      valueWithUnit($("kLead"), fmtSigned(st.mmean, Math.abs(st.mmean) >= 10 ? 1 : 2), "ms");
+      $("kLeadSub").textContent = Math.abs(st.mmean) < 0.05 ? "súbežne (priemer)" : st.mmean < 0 ? "zaostáva (priemer)" : "predbieha (priemer)";
+    } else {
+      $("kLead").textContent = "–";
+      $("kLeadSub").textContent = st && st.en > 20 ? "len pri otáčaní" : "\u00a0";
+    }
+    if (st && st.latN) {
+      valueWithUnit($("kLat"), fmt(st.lat50, 3), "ms");
+      $("kLatSub").textContent = `p50 · p99 ${fmt(st.lat99, 2)} · max ${fmt(st.latMax, 2)}`;
+      $("hdrLat").textContent = fmt(st.lat50, 3) + " ms";
+    } else {
+      $("kLat").textContent = "–"; $("kLatSub").textContent = "\u00a0"; $("hdrLat").textContent = "–";
+    }
+    if (st && st.sn) {
+      valueWithUnit($("kSkew"), fmt(st.srms, 1), "µs");
+      $("kSkewSub").textContent = `RMS · max ${fmt(st.smax, 0)} µs`;
+    } else {
+      $("kSkew").textContent = "–"; $("kSkewSub").textContent = "\u00a0";
+    }
   }
 
-  // ---------- vykreslovanie ----------
-  let lastFrame = performance.now();
-  function frame(now) {
-    const dt = Math.min(0.2, (now - lastFrame) / 1000);
-    if (S.mode === "live" || S.dirty || S.hoverX != null) {
-      lastFrame = now;
-      const win = currentWindow(now);
-      panes.forEach((p, i) => drawPane(p, win, i === panes.length - 1, dt));
-      updateTooltip(win);
-      S.dirty = false;
-      $("emptyState").hidden = S.src.count > 0;
+  // ---------- odozva na zmenu ziadanej rychlosti ----------
+  function detectSteps(buf, from) {
+    const d = S.det, T = buf.T, W = buf.C.wref;
+    for (let i = from; i < buf.count; i++) {
+      const t = T[i], w = W[i];
+      if (w !== w) {                     // chybajuca vzorka sendera: kratku medzeru preskoc, dlhu = sender vypnuty
+        if (t - d.lastValid > 0.3) { d.prev = NaN; d.start = null; }
+        continue;
+      }
+      d.lastValid = t;
+      if (d.prev !== d.prev) { d.prev = w; continue; }
+      if (Math.abs(w - d.prev) > 1e-3) {
+        if (d.start == null) { d.start = i > 0 ? T[i - 1] : t; d.v0 = d.prev; }
+        d.lastChange = t;
+      } else if (d.start != null && t - d.lastChange >= STEP.SETTLE) {
+        finalizeStep(buf, d.start, d.v0, w, t);
+        d.start = null;
+      }
+      d.prev = w;
+      if (d.start != null && t - d.start > STEP.MAX_S) d.start = null;
     }
-    requestAnimationFrame(frame);
+  }
+
+  function finalizeStep(buf, start, v0, v1, end) {
+    if (Math.abs(v1 - v0) < STEP.MIN_DELTA) return;
+    const i0 = lowerBound(buf, start - STEP.PRE), i1 = lowerBound(buf, end + 1e-9);
+    if (i1 - i0 < 10) return;
+    const src = buf.slice(i0, i1);
+    const res = analyzeStep(src, start, v0, v1);
+    S.lastStep = { src, start, end, v0, v1, res, when: new Date() };
+    renderStep();
+    if ($("trigChk").checked) {
+      $("trigChk").checked = false;
+      showStep(S.lastStep);
+    }
+  }
+
+  function analyzeStep(src, tS, v0, v1) {
+    const n = src.count, hz = 1 / src.dt, T = src.T;
+    const W = oddWin(STEP.SMOOTH_MS, hz);
+    const sig = {
+      ref: src.C.wref,
+      m1: movAvg(src.C.w1, W, new Float32Array(n)),
+      m2: movAvg(src.C.w2, W, new Float32Array(n)),
+    };
+    const D = v1 - v0, A = Math.abs(D), sg = Math.sign(D);
+    const iS = lowerBound(src, tS);
+    const hold = Math.max(1, Math.round((STEP.HOLD_MS / 1000) * hz));
+    const band = Math.max(0.05 * A, 5);
+    const prog = (a, i) => (a[i] - v0) * sg;               // postup zmeny v ot/min
+    function cross(a, p) {
+      const lvl = p * A;
+      for (let i = Math.max(1, iS); i < n; i++) {
+        if (!(prog(a, i) >= lvl)) continue;
+        let ok = true;                                    // prechod musi trvat aspon HOLD_MS (sum)
+        for (let j = i + 1; j < Math.min(n, i + hold); j++) if (!(prog(a, j) >= lvl)) { ok = false; break; }
+        if (!ok) continue;
+        const a0 = prog(a, i - 1), a1 = prog(a, i);
+        const f = Number.isFinite(a0) && a1 !== a0 ? (lvl - a0) / (a1 - a0) : 1;
+        return T[i - 1] + Math.min(1, Math.max(0, f)) * (T[i] - T[i - 1]) - tS;
+      }
+      return NaN;
+    }
+    function metrics(a, isRef) {
+      const t10 = cross(a, 0.1), t50 = cross(a, 0.5), t90 = cross(a, 0.9);
+      const out = { t10, t50, t90, rise: t90 - t10 };
+      if (isRef) return out;
+      let over = 0;
+      const i50 = Number.isFinite(t50) ? lowerBound(src, tS + t50) : n;
+      for (let i = i50; i < n; i++) { const v = (a[i] - v1) * sg; if (v > over) over = v; }
+      out.over = (over / A) * 100;
+      let last = -1;
+      for (let i = iS; i < n; i++) if (!(Math.abs(a[i] - v1) <= band)) last = i;
+      out.settle = last < 0 ? 0 : last >= n - hold ? NaN : T[last + 1] - tS;
+      return out;
+    }
+    const ref = metrics(sig.ref, true), m1 = metrics(sig.m1), m2 = metrics(sig.m2);
+    m1.lag = m1.t50 - ref.t50;
+    m2.lag = m2.t50 - ref.t50;
+    // odchylka polohy pocas zmeny
+    const e = src.C.e, k = S.g * 0.006;
+    let emax = 0, en = 0, mmax = 0, msum = 0, mn = 0;
+    for (let i = iS; i < n; i++) {
+      const v = e[i];
+      if (v !== v) continue;
+      en++;
+      if (Math.abs(v) > emax) emax = Math.abs(v);
+      const w = sig.m1[i];
+      if (Math.abs(w) >= MIN_RPM_MS) {
+        const m = v / (k * w);
+        mn++; msum += m;
+        if (Math.abs(m) > mmax) mmax = Math.abs(m);
+      }
+    }
+    return {
+      ref, m1, m2, band, m2m1: m2.t50 - m1.t50,
+      emax: en ? emax : NaN, mmax: mn ? mmax : NaN, mmean: mn ? msum / mn : NaN,
+      rampS: Number.isFinite(ref.t10) && Number.isFinite(ref.t90) ? (ref.t90 - ref.t10) / 0.8 : NaN,
+    };
+  }
+
+  // posun motora 2 voci motoru 1 v ms: zaporny = zaostava
+  function leadText(v) {
+    if (!Number.isFinite(v)) return "–";
+    const a = Math.abs(v), d = a >= 10 ? 1 : 2;
+    if (a < 0.5 * 10 ** -d) return "0 ms · súbežne";
+    return `${fmt(a, d)} ms ${v < 0 ? "zaostáva" : "predbieha"}`;
+  }
+
+  function renderStep() {
+    const st = S.lastStep;
+    $("stepEmpty").hidden = !!st;
+    $("stepBody").hidden = !st;
+    $("stepShow").hidden = !st;
+    if (!st) return;
+    const r = st.res;
+    const head = $("stepHead");
+    const hh = String(st.when.getHours()).padStart(2, "0"), mm = String(st.when.getMinutes()).padStart(2, "0"),
+      ss = String(st.when.getSeconds()).padStart(2, "0");
+    head.replaceChildren(document.createTextNode(`${fmt(st.v0, 0)} → ${fmt(st.v1, 0)} ot/min`), span("t", `${hh}:${mm}:${ss}`));
+    const ms = (v, d = 1) => (Number.isFinite(v) ? fmt(v * 1000, d) + " ms" : "–");
+    const rows = [
+      ["Oneskorenie za žiadanou (50 %)", (m) => (Number.isFinite(m.lag) ? fmtSigned(m.lag * 1000, 1) + " ms" : "–")],
+      ["Nábeh 10 – 90 %", (m) => ms(m.rise, 0)],
+      ["Prekmit", (m) => (Number.isFinite(m.over) ? fmt(m.over, 1) + " %" : "–")],
+      [`Ustálenie (± ${fmt(r.band, 0)} ot/min)`, (m) => (Number.isFinite(m.settle) ? ms(m.settle, 0) : "neustálené")],
+    ];
+    $("stepTable").replaceChildren(...rows.map(([name, f]) => {
+      const tr = document.createElement("tr");
+      const td0 = document.createElement("td");
+      td0.textContent = name;
+      const td1 = document.createElement("td");
+      td1.textContent = f(r.m1);
+      const td2 = document.createElement("td");
+      td2.textContent = f(r.m2);
+      tr.append(td0, td1, td2);
+      return tr;
+    }));
+    $("sM2").textContent = leadText(-r.m2m1 * 1000);       // neskorsi prechod 50 % = motor 2 zaostava
+    $("sM2pos").textContent = leadText(r.mmean);
+    $("sEmax").textContent = Number.isFinite(r.emax) ? `${fmt(r.emax, 2)}°` + (Number.isFinite(r.mmax) ? ` (≈ ${fmtMs(r.mmax)})` : "") : "–";
+    $("stepNote").textContent = `Časy od začiatku zmeny žiadanej (rampa ${Number.isFinite(r.rampS) ? fmt(r.rampS * 1000, 0) + " ms" : "–"}). ` +
+      "Oneskorenie: + = motor prešiel 50 % zmeny neskôr než žiadaná. Rýchlosti vyhladené 10 ms centrovane, bez posunu.";
   }
 
   // ---------- rezimy osciloskopu ----------
@@ -544,90 +878,77 @@
       const on = (b.dataset.run === "live") === (S.mode === "live");
       b.setAttribute("aria-pressed", String(on));
     }
-    const info = $("scopeInfo");
-    info.classList.toggle("armed", S.armed || S.pendingTrig != null);
-    if (S.pendingTrig != null) info.textContent = "Zmena zachytená, dopĺňam záznam…";
-    else if (S.armed) info.textContent = "Čakám na zmenu žiadanej rýchlosti…";
-    else if (S.mode === "live") info.textContent = `Živý obraz · ${LIVE_HZ} Hz`;
-    else if (S.mode === "capture") info.textContent = (S.trigText || "Zachytené") + " · plné rozlíšenie";
-    else info.textContent = "Pozastavené";
-    info.title = S.mode === "live" ? "" : "Koliesko myši: zoom, ťahanie: posun, dvojklik: celé okno";
+    renderInfo();
   }
+  function renderInfo() {
+    const info = $("scopeInfo");
+    info.classList.toggle("armed", $("trigChk").checked);
+    $("cursorClear").hidden = !S.cursors.length;
+    if (S.cursors.length) {
+      const ref = S.mode === "live" ? 0 : S.ref;
+      const [a, b] = S.cursors;
+      let t = "A " + relLabel(a - ref);
+      if (b != null) t += " · B " + relLabel(b - ref) + " · Δt = " + fmtMs(Math.abs(b - a) * 1000);
+      else t += " · klikni pre kurzor B";
+      info.textContent = t;
+    } else if ($("trigChk").checked) info.textContent = "Čakám na zmenu žiadanej rýchlosti…";
+    else if (S.mode === "live") info.textContent = `Živý obraz · ${live ? fmt(live.hz / 1000, 0) : "2"} kHz · plné rozlíšenie`;
+    else if (S.mode === "step") info.textContent = `Zmena ${fmt(S.shownStep.v0, 0)} → ${fmt(S.shownStep.v1, 0)} ot/min · klik: kurzor, koliesko: zoom`;
+    else info.textContent = "Zastavené · klik: kurzor, koliesko: zoom, ťahanie: posun";
+    info.title = S.mode === "live" ? "" : "Klik: kurzor A, druhý klik: kurzor B. Koliesko myši: zoom, ťahanie: posun, dvojklik: celé okno.";
+  }
+  function resetPanes() { for (const p of panes) p.disp = null; S.dirty = true; }
   function goLive() {
     S.mode = "live";
     S.src = live;
     S.view = S.full = null;
-    S.trig = null;
-    S.trigText = "";
-    for (const p of panes) p.disp = null;
+    S.shownStep = null;
+    S.cursors = [];
+    resetPanes();
     setRunButtons();
   }
   function goHold() {
-    if (S.mode !== "live") return;
+    if (S.mode !== "live" || !live) return;
     const win = currentWindow(performance.now());
     if (!win) return;
-    S.src = live.snapshot();
+    const i0 = lowerBound(live, live.lastT - KEEP_S), i1 = live.count;
+    S.src = live.slice(i0, i1);
     S.mode = "hold";
+    S.ref = win.ref;
     S.view = { t0: win.t0, t1: win.t1 };
-    S.full = { ...S.view };
-    S.dirty = true;
+    S.full = { t0: S.src.T[0], t1: S.src.lastT };
+    S.cursors = [];
+    resetPanes();
     setRunButtons();
+    renderStats();
   }
-  async function capture(seconds, trig) {
-    try {
-      const r = await fetch(`/api/capture?s=${encodeURIComponent(seconds.toFixed(2))}`, { credentials: "same-origin" });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const cap = await r.json();
-      if (!cap.t || !cap.t.length) { toast("Zatiaľ nie sú dáta na zachytenie."); return; }
-      const src = ArraySrc.fromCapture(cap);
-      S.src = src;
-      S.mode = "capture";
-      if (trig != null) {
-        S.trig = trig;
-        S.view = { t0: trig - 0.25 * S.span, t1: trig + 0.75 * S.span };
-      } else {
-        S.trig = null;
-        S.trigText = "";
-        S.view = { t0: src.lastT - S.span, t1: src.lastT };
-      }
-      S.full = { ...S.view };
-      for (const p of panes) p.disp = null;
-      S.dirty = true;
-      setRunButtons();
-      renderStats();
-    } catch (err) {
-      toast("Zachytenie zlyhalo: " + err.message);
-    }
+  function showStep(st) {
+    if (!st) return;
+    S.mode = "step";
+    S.src = st.src;
+    S.shownStep = st;
+    S.ref = st.start;
+    S.view = { t0: st.src.T[0], t1: st.src.lastT };
+    S.full = { ...S.view };
+    S.cursors = [];
+    resetPanes();
+    setRunButtons();
+    renderStats();
   }
 
   // ---------- SSE ----------
   function onChunk(d) {
-    if (!d || !d.t || !d.t.length) return;
-    if (S.armed && S.mode === "live") {
-      for (let j = 0; j < d.t.length; j++) {
-        const w = d.wref[j];
-        if (w == null) continue;
-        if (Number.isFinite(S.lastWref) && Math.abs(w - S.lastWref) > 1e-3) {
-          S.armed = false;
-          S.pendingTrig = d.t[j - 1 >= 0 ? j - 1 : j];
-          S.trigText = `Zmena z ${fmt(S.lastWref, 0)} ot/min`;
-          $("trigChk").checked = false;
-          setRunButtons();
-          break;
-        }
-        S.lastWref = w;
-      }
-    } else if (d.wref) {
-      for (let j = d.wref.length - 1; j >= 0; j--) if (d.wref[j] != null) { S.lastWref = d.wref[j]; break; }
-    }
-    live.push(d);
+    if (!d || !d.n) return;
+    if (!live || live.hz !== d.hz) { live = new Buf(d.hz); if (S.mode === "live") S.src = live; S.det.prev = NaN; S.det.start = null; }
+    const dk = new Int32Array(b64bytes(d.dk));
+    const cols = {};
+    for (const c of COLS) cols[c] = new Float32Array(b64bytes(d.c[c]));
+    const n = Math.min(d.n, dk.length);
+    const epoch = live.epoch;
+    const base = live.append(d.t0, dk, cols, n);
+    if (live.epoch !== epoch) { S.det.prev = NaN; S.det.start = null; }   // server zacal novy cas
+    detectSteps(live, base);
     S.lastArrival = performance.now();
-    if (S.pendingTrig != null && live.lastT >= S.pendingTrig + 0.75 * S.span) {
-      const tt = S.pendingTrig;
-      S.pendingTrig = null;
-      const need = (live.lastT - tt) + 0.25 * S.span + CAPTURE_MARGIN_S;
-      capture(Math.min(30, need), tt);
-    }
   }
 
   function connect() {
@@ -661,6 +982,7 @@
   let limitsKey = "";
   function renderStatus(st) {
     S.status = st;
+    if (Number.isFinite(st.rx.g) && st.rx.g) S.g = st.rx.g;
     $("modeChip").textContent = st.mode === "board" ? "Doska · reálne motory" : "Demo · simulácia";
     const [txSev, txText] = TX_STATES[st.tx.state] || ["neutral", st.tx.state];
     const [rxSev, rxText] = RX_STATES[st.rx.state] || ["neutral", st.rx.state];
@@ -694,6 +1016,7 @@
 
     $("nRx").textContent = st.rx.rx == null ? "–" : fmt(st.rx.rx, 0);
     $("nLost").textContent = st.rx.lost == null ? "–" : `${fmt(st.rx.lost, 0)} / ${fmt(st.rx.reordered, 0)}`;
+    $("nRestarts").textContent = st.rx.restarts == null ? "–" : fmt(st.rx.restarts, 0);
     $("nOverruns").textContent = `${st.tx.overruns == null ? "–" : fmt(st.tx.overruns, 0)} / ${st.rx.overruns == null ? "–" : fmt(st.rx.overruns, 0)}`;
     const sh = st.tx.sample_hz || st.rx.sample_hz, rh = st.tx.rate_hz || st.rx.rate_hz;
     $("nRates").textContent = sh || rh ? `${hz(sh)} / ${hz(rh)}` : "–";
@@ -711,6 +1034,7 @@
     }
     if (!running && document.activeElement !== $("spInput")) { $("spInput").value = "0"; $("spSlider").value = "0"; }
     updatePending();
+    renderTuneValues();
   }
   function showFault(el, text) {
     el.hidden = !text;
@@ -771,6 +1095,148 @@
     if (await post("/api/setpoint", { rpm: v })) updatePending();
   }
 
+  // ---------- doladenie regulatorov ----------
+  function fmtGain(v) {
+    if (!Number.isFinite(v)) return "";
+    if (v === 0) return "0";
+    return String(Number(v.toPrecision(4))).replace(".", ",");
+  }
+  function parseGain(s) {
+    const t = String(s).trim().replace(",", ".");
+    if (!t) return NaN;
+    const v = Number(t);
+    return Number.isFinite(v) ? v : NaN;
+  }
+  function boardTune(board) {
+    const st = S.status;
+    if (!st) return { gains: {}, limits: {}, msg: "", online: false };
+    const b = board === 1 ? st.tx : st.rx;
+    return { gains: b.gains || {}, limits: b.gain_limits || {}, msg: b.tune_msg || "",
+      online: board === 1 ? true : st.rx.state !== "OFFLINE" };
+  }
+  function buildTuneGrid() {
+    const def = GAINS[S.tuneBoard];
+    $("tuneHelp").textContent = def.help;
+    $("tuneFile").textContent = def.file;
+    for (const b of document.querySelectorAll("[data-board]")) b.setAttribute("aria-selected", String(+b.dataset.board === S.tuneBoard));
+    const grid = $("tuneGrid");
+    grid.setAttribute("aria-labelledby", "tuneTab" + S.tuneBoard);
+    const els = [];
+    for (const r of def.rows) {
+      const lbl = document.createElement("label");
+      lbl.className = "lbl";
+      lbl.htmlFor = "tune_" + r.k;
+      lbl.title = r.title;
+      lbl.append(document.createTextNode(r.lbl), span("unit", r.unit));
+      const box = document.createElement("div");
+      box.className = "inp";
+      const inp = document.createElement("input");
+      inp.id = "tune_" + r.k;
+      inp.type = "text";
+      inp.inputMode = "decimal";
+      inp.autocomplete = "off";
+      inp.spellcheck = false;
+      inp.dataset.k = r.k;
+      inp.title = r.title;
+      const cur = span("cur", "");
+      cur.id = "tunecur_" + r.k;
+      box.append(inp, cur);
+      const nudge = document.createElement("div");
+      nudge.className = "nudge";
+      for (const [txt, f, ttl] of [["−", 0.8, "−20 %"], ["+", 1.25, "+25 %"]]) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = txt;
+        b.title = ttl;
+        b.setAttribute("aria-label", `${r.lbl} ${ttl}`);
+        b.addEventListener("click", () => {
+          const v = parseGain(inp.value);
+          const base = Number.isFinite(v) ? v : boardTune(S.tuneBoard).gains[r.k];
+          if (!Number.isFinite(base)) return;
+          inp.value = fmtGain(base === 0 ? 0 : base * f);
+          onTuneInput(inp);
+        });
+        nudge.append(b);
+      }
+      inp.addEventListener("input", () => onTuneInput(inp));
+      inp.addEventListener("keydown", (ev) => { if (ev.key === "Enter") applyTune(); });
+      els.push(lbl, box, nudge);
+    }
+    grid.replaceChildren(...els);
+    renderTuneValues(true);
+  }
+  function onTuneInput(inp) {
+    const k = inp.dataset.k;
+    const { gains, limits } = boardTune(S.tuneBoard);
+    const v = parseGain(inp.value);
+    const lim = limits[k];
+    const bad = !Number.isFinite(v) || (lim && (v < lim[0] || v > lim[1]));
+    const changed = Number.isFinite(v) && Number.isFinite(gains[k]) && Math.abs(v - gains[k]) > 1e-12 * Math.max(1, Math.abs(v));
+    inp.classList.toggle("invalid", bad);
+    inp.classList.toggle("changed", !bad && changed);
+    if (changed || bad) S.tuneDirty[S.tuneBoard][k] = inp.value;
+    else delete S.tuneDirty[S.tuneBoard][k];
+    updateTuneButtons();
+  }
+  function updateTuneButtons() {
+    const dirty = S.tuneDirty[S.tuneBoard];
+    const keys = Object.keys(dirty);
+    const { online, gains } = boardTune(S.tuneBoard);
+    const anyBad = !!document.querySelector("#tuneGrid input.invalid");
+    const usable = online && Object.keys(gains).length > 0;
+    $("tuneApply").disabled = !usable || !keys.length || anyBad;
+    $("tuneApply").textContent = keys.length ? `Použiť zmeny (${keys.length})` : "Použiť zmeny";
+    $("tuneReset").disabled = !usable;
+  }
+  function renderTuneValues(force) {
+    const board = S.tuneBoard;
+    const { gains, limits, msg, online } = boardTune(board);
+    const def = GAINS[board];
+    const usable = online && Object.keys(gains).length > 0;
+    const dirty = S.tuneDirty[board];
+    for (const r of def.rows) {
+      const inp = $("tune_" + r.k);
+      if (!inp) continue;
+      inp.disabled = !usable;
+      const g = gains[r.k];
+      if (r.k in dirty) {                       // zmena sa uz prejavila v regulatore: uz nie je rozpracovana
+        const v = parseGain(dirty[r.k]);
+        if (Number.isFinite(v) && Number.isFinite(g) && Math.abs(v - g) <= 1e-6 * Math.max(Math.abs(v), 1e-9)) {
+          delete dirty[r.k];
+          if (document.activeElement !== inp) inp.classList.remove("changed", "invalid");
+        }
+      }
+      const lim = limits[r.k];
+      const cur = $("tunecur_" + r.k);
+      cur.textContent = usable ? `aktuálne ${fmtGain(g)}` : "";
+      inp.title = lim ? `${r.title} (rozsah ${fmtGain(lim[0])} až ${fmtGain(lim[1])})` : r.title;
+      if ((force || !(r.k in S.tuneDirty[board])) && document.activeElement !== inp) {
+        if (!(r.k in S.tuneDirty[board])) { inp.value = fmtGain(g); inp.classList.remove("changed", "invalid"); }
+        else inp.value = S.tuneDirty[board][r.k];
+      }
+    }
+    const m = $("tuneMsg");
+    if (!online) m.replaceChildren(icon("serious"), span("", "Doska 2 neposiela telemetriu."));
+    else if (!Object.keys(gains).length) m.replaceChildren(icon("neutral"), span("", board === 1 ? "Doladenie je len v režime voltage_pi." : "Doladenie je len v režime voltage_pd."));
+    else if (msg) m.replaceChildren(icon(msg.includes("chyba") ? "warning" : "good"), span("", "Posledná zmena: " + msg));
+    else m.replaceChildren();
+    $("tuneToml").textContent = usable ? def.section + "\n" + def.rows.map((r) => `${r.k} = ${Number(gains[r.k].toPrecision(6))}`).join("\n") : "–";
+    updateTuneButtons();
+  }
+  async function applyTune() {
+    const board = S.tuneBoard;
+    const dirty = S.tuneDirty[board];
+    const set = {};
+    for (const [k, s] of Object.entries(dirty)) {
+      const v = parseGain(s);
+      if (!Number.isFinite(v)) { toast("Neplatné číslo pri " + k); return; }
+      set[k] = v;
+    }
+    if (!Object.keys(set).length) return;
+    const r = await post("/api/tune", { board, set });
+    if (r) toast("Doladenie: " + r.result);      // rozpracovane hodnoty zmiznu, ked ich potvrdi stav dosky
+  }
+
   // ---------- udalosti UI ----------
   $("enableBtn").addEventListener("click", () => {
     const st = S.status;
@@ -795,47 +1261,73 @@
   $("rxToggle").addEventListener("click", (ev) => post("/api/rx", { cmd: ev.currentTarget.dataset.cmd || "disable" }));
   $("rxReset").addEventListener("click", () => post("/api/rx", { cmd: "reset" }));
 
+  for (const b of document.querySelectorAll("[data-board]")) {
+    b.addEventListener("click", () => { S.tuneBoard = +b.dataset.board; buildTuneGrid(); });
+  }
+  $("tuneApply").addEventListener("click", applyTune);
+  $("tuneReset").addEventListener("click", async () => {
+    const board = S.tuneBoard;
+    const r = await post("/api/tune", { board, defaults: true });
+    if (r) { S.tuneDirty[board] = {}; toast("Doladenie: " + r.result); setTimeout(() => renderTuneValues(true), 700); }
+  });
+
   for (const b of document.querySelectorAll("[data-run]")) {
     b.addEventListener("click", () => {
-      S.armed = false; S.pendingTrig = null; $("trigChk").checked = false;
+      $("trigChk").checked = false;
       if (b.dataset.run === "live") goLive(); else goHold();
-      setRunButtons();
     });
   }
   for (const b of document.querySelectorAll("[data-span]")) {
     b.addEventListener("click", () => {
       S.span = +b.dataset.span;
       for (const o of document.querySelectorAll("[data-span]")) o.setAttribute("aria-pressed", String(o === b));
-      if (S.mode !== "live" && S.view) {
-        const c = S.trig != null ? S.trig : S.view.t1;
-        S.view = S.trig != null ? { t0: c - 0.25 * S.span, t1: c + 0.75 * S.span } : { t0: c - S.span, t1: c };
-      }
-      for (const p of panes) p.disp = null;
-      S.dirty = true;
+      if (S.mode === "step" && S.view) S.view = { t0: S.ref - 0.2 * S.span, t1: S.ref + 0.8 * S.span };
+      else if (S.mode === "hold" && S.view) S.view = { t0: S.view.t1 - S.span, t1: S.view.t1 };
+      resetPanes();
       renderStats();
     });
   }
-  $("trigChk").addEventListener("change", (ev) => {
-    S.armed = ev.target.checked;
-    S.pendingTrig = null;
-    if (S.armed && S.mode !== "live") goLive();
-    setRunButtons();
+  $("smoothSel").addEventListener("change", (ev) => {
+    S.smoothMs = +ev.target.value;
+    $("noteSpeed").textContent = S.smoothMs ? `vyhladené ${S.smoothMs} ms` : "surové vzorky 2 kHz";
+    S.dirty = true;
   });
-  $("captureBtn").addEventListener("click", () => {
-    S.armed = false; S.pendingTrig = null; $("trigChk").checked = false;
-    capture(S.span, null);
+  for (const b of document.querySelectorAll("[data-eunit]")) {
+    b.addEventListener("click", () => {
+      S.eunit = b.dataset.eunit;
+      for (const o of document.querySelectorAll("[data-eunit]")) o.setAttribute("aria-pressed", String(o === b));
+      const t = $("errTitle");
+      t.replaceChildren(document.createTextNode(S.eunit === "ms" ? "Časový posun motora 2 voči motoru 1 " : "Odchýlka polohy motora 2 od motora 1 "),
+        span("unit", S.eunit === "ms" ? "ms" : "°"));
+      $("noteErr").textContent = S.eunit === "ms" ? "odchýlka / rýchlosť, nad 20 ot/min · − = zaostáva" : "vzorky v rovnakom čase PTP · − = motor 2 zaostáva";
+      resetPanes();
+    });
+  }
+  for (const b of document.querySelectorAll("[data-timing]")) {
+    b.addEventListener("click", () => {
+      S.timing = b.dataset.timing;
+      for (const o of document.querySelectorAll("[data-timing]")) o.setAttribute("aria-pressed", String(o === b));
+      $("noteTiming").textContent = S.timing === "lat" ? "od odoslania paketu na doske 1 po príjem na doske 2" : "rozdiel okamihov čítania polohy, doska 2 − doska 1";
+      resetPanes();
+    });
+  }
+  $("trigChk").addEventListener("change", () => {
+    if ($("trigChk").checked && S.mode !== "live") goLive();
+    renderInfo();
   });
+  $("stepShow").addEventListener("click", () => showStep(S.lastStep));
+  $("cursorClear").addEventListener("click", () => { S.cursors = []; S.dirty = true; renderInfo(); });
   $("csvBtn").addEventListener("click", exportCsv);
   for (const b of document.querySelectorAll(".legend button")) {
     b.addEventListener("click", () => {
       const c = b.dataset.series;
       S.enabled[c] = !S.enabled[c];
       b.setAttribute("aria-pressed", String(S.enabled[c]));
-      S.dirty = true;
+      resetPanes();
     });
   }
 
-  // kurzor, zoom a posun nad grafmi
+  // kurzor, kurzory A/B, zoom a posun nad grafmi
   const panesEl = $("panes");
   function localXY(ev) {
     const r = panes[0].canvas.getBoundingClientRect();
@@ -843,22 +1335,41 @@
     S.hoverOffset = r.left - host.left;
     return { x: ev.clientX - r.left, y: ev.clientY - host.top };
   }
+  function xToTime(x) {
+    const win = currentWindow(performance.now());
+    const pw = panes[0].w - M.L - M.R;
+    if (!win || pw <= 0) return NaN;
+    return win.t0 + ((x - M.L) / pw) * (win.t1 - win.t0);
+  }
   panesEl.addEventListener("pointermove", (ev) => {
     const { x, y } = localXY(ev);
     if (S.drag && S.view) {
+      if (Math.abs(x - S.drag.x) > 3) S.drag.moved = true;
       const pw = panes[0].w - M.L - M.R;
       const dt = ((x - S.drag.x) / pw) * (S.drag.view.t1 - S.drag.view.t0);
-      S.view = { t0: S.drag.view.t0 - dt, t1: S.drag.view.t1 - dt };
+      if (S.drag.moved) S.view = { t0: S.drag.view.t0 - dt, t1: S.drag.view.t1 - dt };
     }
     S.hoverX = x; S.hoverY = y; S.dirty = true;
   });
   panesEl.addEventListener("pointerleave", () => { S.hoverX = null; S.drag = null; S.dirty = true; tooltip.hidden = true; });
   panesEl.addEventListener("pointerdown", (ev) => {
     if (S.mode === "live" || !S.view) return;
-    S.drag = { x: localXY(ev).x, view: { ...S.view } };
+    S.drag = { x: localXY(ev).x, view: { ...S.view }, moved: false };
     panesEl.setPointerCapture(ev.pointerId);
   });
-  panesEl.addEventListener("pointerup", () => { if (S.drag) { S.drag = null; renderStats(); } });
+  panesEl.addEventListener("pointerup", (ev) => {
+    if (!S.drag) return;
+    const moved = S.drag.moved;
+    S.drag = null;
+    if (moved) { renderStats(); return; }
+    const x = localXY(ev).x;
+    if (x < M.L || x > panes[0].w - M.R) return;
+    const t = xToTime(x);
+    if (!Number.isFinite(t)) return;
+    S.cursors = S.cursors.length === 1 ? [S.cursors[0], t] : [t];
+    S.dirty = true;
+    renderInfo();
+  });
   panesEl.addEventListener("wheel", (ev) => {
     if (S.mode === "live" || !S.view) return;
     ev.preventDefault();
@@ -866,44 +1377,61 @@
     const { x } = localXY(ev);
     const f = Math.exp(ev.deltaY * 0.0015);
     const tc = S.view.t0 + ((x - M.L) / pw) * (S.view.t1 - S.view.t0);
-    let t0 = tc - (tc - S.view.t0) * f, t1 = tc + (S.view.t1 - tc) * f;
-    if (t1 - t0 < 0.005) return;
+    const t0 = tc - (tc - S.view.t0) * f, t1 = tc + (S.view.t1 - tc) * f;
+    if (t1 - t0 < 0.004) return;
     S.view = { t0, t1 };
-    for (const p of panes) p.disp = null;
-    S.dirty = true;
+    resetPanes();
     clearTimeout(S.wheelTimer);
     S.wheelTimer = setTimeout(renderStats, 150);
   }, { passive: false });
   panesEl.addEventListener("dblclick", () => {
     if (S.mode === "live" || !S.full) return;
     S.view = { ...S.full };
-    for (const p of panes) p.disp = null;
-    S.dirty = true;
+    S.cursors = [];
+    resetPanes();
+    renderInfo();
     renderStats();
   });
 
   function exportCsv() {
     const win = currentWindow(performance.now());
-    if (!win || !S.src.count) { toast("Nie sú dáta na export."); return; }
-    const src = S.src;
+    const src = S.mode === "live" ? live : S.src;
+    if (!win || !src || !src.count) { toast("Nie sú dáta na export."); return; }
     const i0 = lowerBound(src, win.t0), i1 = lowerBound(src, win.t1);
-    const names = ["t_s", "rpm_ref", "speed1_rpm", "speed2_rpm", "sync_err_deg", "u1_v", "u2_v", "sample_skew_us", "lat_ms", "state2"];
+    const names = ["t_ms", "rpm_ref", "speed1_rpm", "speed2_rpm", "sync_err_deg", "u1_v", "u2_v", "sample_skew_us", "lat_ms", "state2"];
     const lines = [names.join(",")];
     for (let i = i0; i < i1; i++) {
-      const vals = [(src.t(i) - win.ref).toFixed(4)];
-      for (const c of COLS) { const v = src.v(c, i); vals.push(Number.isFinite(v) ? String(+v.toFixed(5)) : ""); }
+      const vals = [((src.T[i] - win.ref) * 1000).toFixed(2)];
+      for (const c of COLS) { const v = src.C[c][i]; vals.push(Number.isFinite(v) ? String(+v.toFixed(5)) : ""); }
       lines.push(vals.join(","));
     }
     const blob = new Blob([lines.join("\n") + "\n"], { type: "text/csv" });
     const a = document.createElement("a");
     const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
     a.href = URL.createObjectURL(blob);
-    a.download = `kd240_${S.mode === "capture" ? "zachytenie_2kHz" : "okno_500Hz"}_${stamp}.csv`;
+    a.download = `kd240_${S.mode === "step" ? "odozva" : "okno"}_2kHz_${stamp}.csv`;
     document.body.append(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-    toast(`Uložených ${i1 - i0} riadkov`);
+    toast(`Uložených ${i1 - i0} riadkov (2 kHz)`);
+  }
+
+  // ---------- vykreslovanie ----------
+  let lastFrame = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.2, (now - lastFrame) / 1000);
+    if (S.mode === "live" || S.dirty || S.hoverX != null) {
+      lastFrame = now;
+      const win = currentWindow(now);
+      const src = S.mode === "live" ? live : S.src;
+      const fd = win && src && src.count ? frameData(src, win.t0, win.t1) : null;
+      panes.forEach((p, i) => drawPane(p, win, fd, i === panes.length - 1, dt));
+      updateTooltip(win, fd);
+      S.dirty = false;
+      $("emptyState").hidden = !!(src && src.count);
+    }
+    requestAnimationFrame(frame);
   }
 
   // tema
@@ -925,9 +1453,14 @@
   renderConn();
   setPill($("pillTx"), "neutral", "Doska 1", "–");
   setPill($("pillRx"), "neutral", "Doska 2", "–");
+  $("noteSpeed").textContent = "vyhladené 10 ms";
+  $("noteErr").textContent = "vzorky v rovnakom čase PTP · − = motor 2 zaostáva";
+  $("noteTiming").textContent = "od odoslania paketu na doske 1 po príjem na doske 2";
   resize();
+  buildTuneGrid();
+  renderStep();
   setRunButtons();
   connect();
-  setInterval(renderStats, 300);
+  setInterval(() => { renderStats(); if (S.mode === "live") renderInfo(); }, 300);
   requestAnimationFrame(frame);
 })();

@@ -5,7 +5,11 @@ su z toho isteho okamihu. Hub ich spoji do jedneho riadku a vypocita:
     e    = theta2 - d_off - g * theta1      synchronizacna chyba [deg] (len ked doska 2 sleduje, stav RUN)
     skew = lag2 - lag1                      casovy posun vzoriek medzi doskami [us]
 Riadky sa uvolnuju s oneskorenim HOLD_S, aby stihli dojst davky z oboch dosiek.
+
+Zivy prud ide do prehliadaca v plnom rozliseni (2 kHz) binarne: kazdy stlpec ako float32 v base64, cisla vzoriek
+ako int32 posun od prvej vzorky davky. JSON s tisickami cisel by na doske 1 zbytocne zatazoval jadro 0.
 """
+import base64
 import math
 import threading
 from array import array
@@ -16,7 +20,6 @@ NAN = float("nan")
 # stlpce spojeneho riadku (okrem k)
 COLUMNS = ("wref", "w1", "w2", "e", "u1", "u2", "skew", "lat", "st2")
 HOLD_S = 0.1
-LIVE_HZ = 500.0          # zivy prud do prehliadaca; plne rozlisenie cez zachytenie
 STATE_NAMES = {0: "WAIT", 1: "RUN", 2: "FAULT", 3: "OFF"}
 
 
@@ -57,8 +60,8 @@ class Hub:
         self.next_k = None
         self.k0 = None          # k, od ktoreho sa pocita cas t v prehliadaci
         self.g = 1.0
-        self.live_k = []
-        self.live = {c: [] for c in COLUMNS}
+        self.live_k = array("q")
+        self.live = {c: array("f") for c in COLUMNS}
         self.rows = 0
 
     # --- vstup -------------------------------------------------------------------------------
@@ -111,7 +114,6 @@ class Hub:
                 self.next_k = max(limit - back, min(waiting, default=limit))
             if self.k0 is None:
                 self.k0 = self.next_k
-            dec = max(1, int(round(self.sample_hz / LIVE_HZ)))
             g = self.g
             n = 0
             for k in range(self.next_k, limit + 1):
@@ -122,10 +124,9 @@ class Hub:
                 row = merge(t1, r2, g)
                 self.ring.add(k, row)
                 n += 1
-                if k % dec == 0:
-                    self.live_k.append(k)
-                    for c, v in zip(COLUMNS, row):
-                        self.live[c].append(v)
+                self.live_k.append(k)
+                for c, v in zip(COLUMNS, row):
+                    self.live[c].append(v)
             self.next_k = max(self.next_k, limit + 1)
             self.rows += n
             # neskoro dosle vzorky (k < next_k) by v slovnikoch zostali navzdy
@@ -136,17 +137,18 @@ class Hub:
             return n
 
     def take_live(self):
-        """Nove riadky zivho prudu od posledneho volania: {t: [...], stlpce...} alebo None."""
+        """Nove riadky zivho prudu od posledneho volania alebo None:
+        {n, hz, t0 [s od k0], dk: base64 int32 (k - prve k), c: {stlpec: base64 float32, NaN = chyba hodnota}}."""
         with self.lock:
             if not self.live_k:
                 return None
-            dt = 1.0 / self.sample_hz
-            k0 = self.k0
-            out = {"t": [round((k - k0) * dt, 4) for k in self.live_k]}
-            for c in COLUMNS:
-                out[c] = [_r(v) for v in self.live[c]]
-            self.live_k = []
-            self.live = {c: [] for c in COLUMNS}
+            ks = self.live_k
+            first = ks[0]
+            dk = array("i", (k - first for k in ks))
+            out = {"n": len(ks), "hz": self.sample_hz, "t0": round((first - self.k0) / self.sample_hz, 6),
+                   "dk": _b64(dk), "c": {c: _b64(self.live[c]) for c in COLUMNS}}
+            self.live_k = array("q")
+            self.live = {c: array("f") for c in COLUMNS}
             return out
 
     def capture(self, seconds: float):
@@ -175,6 +177,13 @@ def merge(t1, r2, g):
     e = th2 - d_off - g * th1 if (t1 is not None and r2 is not None and st2 == 1) else NAN
     skew = lag2 - lag1 if (t1 is not None and r2 is not None) else NAN
     return (wref, w1, w2, e, u1, u2, skew, lat, st2)
+
+
+def _b64(a):
+    if a.itemsize == 4 and array("i", [1]).tobytes()[0] != 1:     # prehliadac cita little-endian
+        a = array(a.typecode, a)
+        a.byteswap()
+    return base64.b64encode(a.tobytes()).decode("ascii")
 
 
 def _r(v, nd=4):

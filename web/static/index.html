@@ -25,9 +25,9 @@
       <span class="pill" id="pillConn"></span>
       <span class="pill" id="pillTx"></span>
       <span class="pill" id="pillRx"></span>
-      <span class="metric"><span class="k">Stratené pakety</span><span class="v" id="hdrLoss">–</span></span>
+      <span class="metric"><span class="k">Odchýlka RMS</span><span class="v" id="hdrErr">–</span></span>
       <span class="metric"><span class="k">Latencia p50</span><span class="v" id="hdrLat">–</span></span>
-      <span class="metric opt"><span class="k">Posun vzoriek RMS</span><span class="v" id="hdrSkew">–</span></span>
+      <span class="metric opt"><span class="k">Stratené pakety</span><span class="v" id="hdrLoss">–</span></span>
     </div>
 
     <div class="top-actions">
@@ -70,7 +70,7 @@
           <button class="btn" type="button" data-rpm="400">400</button>
           <button class="btn zero" type="button" data-rpm="0">0 · zastaviť rampou</button>
         </div>
-        <p class="help" id="spHelp">Enter alebo Použiť odošle hodnotu. Rýchle hodnoty sa použijú hneď.</p>
+        <p class="help" id="spHelp">Enter alebo Použiť odošle hodnotu. Rýchle hodnoty sa použijú hneď. Po každej zmene sa vpravo vyhodnotí odozva.</p>
         <dl class="facts">
           <dt>Aktívna žiadaná</dt><dd id="fSet">–</dd>
           <dt>Rampa</dt><dd id="fRamp">–</dd>
@@ -90,8 +90,28 @@
         </div>
         <dl class="facts">
           <dt>Regulátor</dt><dd id="fRxCtrl">–</dd>
-          <dt>Limit chyby</dt><dd id="fRxLimit">–</dd>
+          <dt>Limit odchýlky</dt><dd id="fRxLimit">–</dd>
         </dl>
+      </section>
+
+      <section class="card" aria-labelledby="tuneTitle">
+        <header><h2 id="tuneTitle">Doladenie regulátorov</h2></header>
+        <div class="seg tabs" role="tablist" aria-label="Regulátor">
+          <button type="button" role="tab" id="tuneTab1" data-board="1" aria-selected="true">Doska 1 · rýchlosť</button>
+          <button type="button" role="tab" id="tuneTab2" data-board="2" aria-selected="false">Doska 2 · poloha</button>
+        </div>
+        <p class="help" id="tuneHelp">–</p>
+        <div class="tune-grid" id="tuneGrid" role="tabpanel"></div>
+        <div class="btn-row tune-actions">
+          <button class="btn primary" id="tuneApply" type="button" disabled>Použiť zmeny</button>
+          <button class="btn" id="tuneReset" type="button" title="Vráti zosilnenia na hodnoty z konfiguračného súboru">Pôvodné</button>
+        </div>
+        <p class="tune-msg" id="tuneMsg" aria-live="polite"></p>
+        <details class="toml">
+          <summary>Hodnoty pre konfiguráciu (TOML)</summary>
+          <pre id="tuneToml"></pre>
+          <p class="help">Zmeny z dashboardu platia do reštartu programu. Natrvalo ich zapíš do <span id="tuneFile">config/board1.toml</span>.</p>
+        </details>
       </section>
 
       <section class="card events" aria-labelledby="evTitle">
@@ -108,21 +128,33 @@
             <svg width="8" height="8" aria-hidden="true"><circle cx="4" cy="4" r="4" fill="currentColor"/></svg>Živý
           </button>
           <button type="button" data-run="hold" aria-pressed="false">
-            <svg width="8" height="9" aria-hidden="true"><rect width="3" height="9" fill="currentColor"/><rect x="5" width="3" height="9" fill="currentColor"/></svg>Pozastaviť
+            <svg width="8" height="9" aria-hidden="true"><rect width="3" height="9" fill="currentColor"/><rect x="5" width="3" height="9" fill="currentColor"/></svg>Zastaviť
           </button>
         </div>
-        <div class="seg" role="group" aria-label="Časová základňa" id="spanSeg" title="Časová základňa (šírka okna)">
+        <div class="seg" role="group" aria-label="Časová základňa (šírka okna)" title="Časová základňa (šírka okna)">
+          <button type="button" data-span="0.1" aria-pressed="false">100 ms</button>
+          <button type="button" data-span="0.2" aria-pressed="false">200 ms</button>
+          <button type="button" data-span="0.5" aria-pressed="false">500 ms</button>
+          <button type="button" data-span="1" aria-pressed="true">1 s</button>
           <button type="button" data-span="2" aria-pressed="false">2 s</button>
           <button type="button" data-span="5" aria-pressed="false">5 s</button>
-          <button type="button" data-span="10" aria-pressed="true">10 s</button>
-          <button type="button" data-span="20" aria-pressed="false">20 s</button>
+          <button type="button" data-span="10" aria-pressed="false">10 s</button>
         </div>
-        <label class="check" title="Pri najbližšej zmene žiadanej rýchlosti zachytí priebeh v plnom rozlíšení a zastaví obraz">
-          <input type="checkbox" id="trigChk"> Zachytiť pri zmene
+        <label class="select" title="Kĺzavý priemer (centrovaný, bez časového posunu). Rýchlosť z knižnice AMD má pri 2 kHz šum ±15 ot/min.">
+          Vyhladenie
+          <select id="smoothSel">
+            <option value="0">vyp. (2 kHz)</option>
+            <option value="2">2 ms</option>
+            <option value="10" selected>10 ms</option>
+            <option value="50">50 ms</option>
+          </select>
+        </label>
+        <label class="check" title="Po najbližšej zmene žiadanej rýchlosti zastaví obraz na jej priebehu">
+          <input type="checkbox" id="trigChk"> Zastaviť pri zmene
         </label>
         <span class="scope-info" id="scopeInfo">–</span>
-        <button class="btn toolbar-btn" id="captureBtn" type="button" title="Načíta posledné okno v plnom rozlíšení 2 kHz">Zachytiť 2 kHz</button>
-        <button class="btn toolbar-btn" id="csvBtn" type="button" title="Uloží zobrazené okno do CSV">Export CSV</button>
+        <button class="btn toolbar-btn" id="cursorClear" type="button" hidden>Zrušiť kurzory</button>
+        <button class="btn toolbar-btn" id="csvBtn" type="button" title="Uloží zobrazené okno v plnom rozlíšení do CSV">Export CSV</button>
       </div>
 
       <div class="panes" id="panes">
@@ -134,15 +166,30 @@
               <li><button type="button" data-series="w1" aria-pressed="true"><i class="key m1"></i>Motor 1</button></li>
               <li><button type="button" data-series="w2" aria-pressed="true"><i class="key m2"></i>Motor 2</button></li>
             </ul>
+            <span class="pane-note" id="noteSpeed">–</span>
           </div>
           <canvas aria-label="Graf otáčok"></canvas>
         </div>
         <div class="pane" data-pane="err">
           <div class="pane-head">
-            <h3>Synchronizačná chyba θ₂ − θ₁ <span class="unit">°</span></h3>
-            <span class="pane-note">vzorky s rovnakým časom PTP</span>
+            <h3 id="errTitle">Odchýlka polohy motora 2 od motora 1 <span class="unit">°</span></h3>
+            <div class="seg mini" role="group" aria-label="Jednotka odchýlky">
+              <button type="button" data-eunit="deg" aria-pressed="true" title="Uhol: θ₂ − θ₁ vo vzorkách s rovnakým časom PTP">°</button>
+              <button type="button" data-eunit="ms" aria-pressed="false" title="Čas: o koľko motor 2 predbieha (+) alebo zaostáva (−) za motorom 1 = odchýlka / rýchlosť">ms</button>
+            </div>
+            <span class="pane-note" id="noteErr">–</span>
           </div>
-          <canvas aria-label="Graf synchronizačnej chyby"></canvas>
+          <canvas aria-label="Graf odchýlky polohy"></canvas>
+        </div>
+        <div class="pane" data-pane="timing">
+          <div class="pane-head">
+            <div class="seg mini" role="group" aria-label="Časovanie">
+              <button type="button" data-timing="lat" aria-pressed="true">Latencia siete <span class="unit">ms</span></button>
+              <button type="button" data-timing="skew" aria-pressed="false">Posun vzoriek <span class="unit">µs</span></button>
+            </div>
+            <span class="pane-note" id="noteTiming">–</span>
+          </div>
+          <canvas aria-label="Graf časovania siete"></canvas>
         </div>
         <div class="pane" data-pane="volt">
           <div class="pane-head">
@@ -154,12 +201,6 @@
           </div>
           <canvas aria-label="Graf napätia"></canvas>
         </div>
-        <div class="pane" data-pane="skew">
-          <div class="pane-head">
-            <h3>Časový posun vzoriek doska 2 − doska 1 <span class="unit">µs</span></h3>
-          </div>
-          <canvas aria-label="Graf časového posunu vzoriek"></canvas>
-        </div>
         <div class="tooltip" id="tooltip" hidden></div>
         <div class="empty-state" id="emptyState" hidden><div><strong>Zatiaľ žiadne dáta</strong><span id="emptyText">Čakám na telemetriu z dosiek.</span></div></div>
       </div>
@@ -167,28 +208,45 @@
 
     <!-- merania -->
     <aside class="side right">
-      <section class="card" aria-labelledby="measTitle">
-        <header><h2 id="measTitle">Merania</h2><span class="win" id="measWin">–</span></header>
+      <section class="card" aria-labelledby="syncTitle">
+        <header><h2 id="syncTitle">Synchronizácia</h2><span class="win" id="measWin">–</span></header>
         <div class="hero">
-          <span class="label">Synchronizačná chyba RMS</span>
+          <span class="label">Odchýlka polohy motora 2 (RMS)</span>
           <span class="value" id="heroErr">–</span>
           <span class="sub" id="heroErrSub">Doska 2 nesleduje</span>
         </div>
-        <table class="meas" aria-label="Hodnoty kanálov v zobrazenom okne">
-          <thead><tr><th scope="col">Kanál</th><th scope="col">Posl.</th><th scope="col">Priemer</th><th scope="col">Min</th><th scope="col">Max</th></tr></thead>
-          <tbody id="measBody"></tbody>
-        </table>
+        <div class="kpis">
+          <div class="kpi"><span class="k">Motor 2 voči motoru 1</span><span class="v" id="kLead">–</span><span class="s" id="kLeadSub">&nbsp;</span></div>
+          <div class="kpi"><span class="k">Najväčšia odchýlka</span><span class="v" id="kMax">–</span><span class="s" id="kMaxSub">&nbsp;</span></div>
+          <div class="kpi"><span class="k">Latencia siete</span><span class="v" id="kLat">–</span><span class="s" id="kLatSub">&nbsp;</span></div>
+          <div class="kpi"><span class="k">Posun vzoriek dosiek</span><span class="v" id="kSkew">–</span><span class="s" id="kSkewSub">&nbsp;</span></div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="stepTitle">
+        <header><h2 id="stepTitle">Odozva na zmenu rýchlosti</h2><button class="btn small" id="stepShow" type="button" hidden>Zobraziť v grafe</button></header>
+        <p class="help step-empty" id="stepEmpty">Zmeň žiadanú rýchlosť, napr. 100 → 200 ot/min. Po ustálení sa tu ukáže, ako rýchlo motory zareagovali a o koľko motor 2 zaostal.</p>
+        <div id="stepBody" hidden>
+          <div class="step-head" id="stepHead">–</div>
+          <table class="meas" aria-label="Odozva motorov na zmenu žiadanej rýchlosti">
+            <thead><tr><th scope="col"></th><th scope="col"><i class="key m1"></i>Motor 1</th><th scope="col"><i class="key m2"></i>Motor 2</th></tr></thead>
+            <tbody id="stepTable"></tbody>
+          </table>
+          <div class="step-sum">
+            <div class="row"><span class="k">Motor 2 voči motoru 1</span><span class="v" id="sM2">–</span><span class="s">podľa rýchlosti (prechod 50 %)</span></div>
+            <div class="row"><span class="k">&nbsp;</span><span class="v" id="sM2pos">–</span><span class="s">podľa polohy (priemer počas zmeny)</span></div>
+            <div class="row"><span class="k">Najväčšia odchýlka polohy</span><span class="v" id="sEmax">–</span><span class="s">počas zmeny</span></div>
+          </div>
+          <p class="help" id="stepNote">–</p>
+        </div>
       </section>
 
       <section class="card" aria-labelledby="netTitle">
         <header><h2 id="netTitle">Sieť TSN a čas</h2></header>
         <dl class="facts net">
-          <dt>Latencia p50 / p99</dt><dd id="nLat">–</dd>
-          <dt>Latencia max</dt><dd id="nLatMax">–</dd>
-          <dt>Posun vzoriek RMS / max</dt><dd id="nSkew">–</dd>
-          <div class="sep"></div>
           <dt>Prijaté pakety</dt><dd id="nRx">–</dd>
           <dt>Stratené / mimo poradia</dt><dd id="nLost">–</dd>
+          <dt>Spustenia sendera</dt><dd id="nRestarts">–</dd>
           <div class="sep"></div>
           <dt>Vynechané cykly 1 / 2</dt><dd id="nOverruns">–</dd>
           <dt>Vzorkovanie / riadenie</dt><dd id="nRates">–</dd>

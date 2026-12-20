@@ -40,6 +40,10 @@ class FakeDash:
         self.calls.append(("rx", cmd))
         return True, cmd
 
+    def tune(self, board, values, defaults):
+        self.calls.append(("tune", board, values, defaults))
+        return True, "ok"
+
 
 class WebAuthTests(unittest.TestCase):
     @classmethod
@@ -71,6 +75,19 @@ class WebAuthTests(unittest.TestCase):
     def post(self, path, obj, **kw):
         h = {"Content-Type": "application/json", **kw.pop("headers", {})}
         return self.req("POST", path, json.dumps(obj), h, **kw)
+
+    def test_tune_request_checks(self):
+        r, _ = self.post("/api/tune", {"board": 3, "set": {"kp_v_per_rpm": 0.005}})
+        self.assertEqual(r.status, 400)
+        r, _ = self.post("/api/tune", {"board": True, "set": {}})
+        self.assertEqual(r.status, 400)
+        r, _ = self.post("/api/tune", {"board": 2, "set": [1, 2]})
+        self.assertEqual(r.status, 400)
+        r, _ = self.post("/api/tune", {"board": 2, "set": {"kp_v_per_deg": 0.03}}, cookie=False)
+        self.assertEqual(r.status, 401)
+        r, _ = self.post("/api/tune", {"board": 1, "defaults": True})
+        self.assertEqual(r.status, 200)
+        self.assertEqual(self.httpd.dash.calls[-1], ("tune", 1, {}, True))
 
     def test_without_cookie_everything_is_closed(self):
         for path in ("/api/status", "/api/stream", "/api/capture", "/static/app.js"):
@@ -111,6 +128,34 @@ class WebAuthTests(unittest.TestCase):
         self.assertEqual(r.status, 200)
         self.assertIn("script-src 'self'", r.getheader("Content-Security-Policy"))
         self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+
+
+class DashboardTuneTests(unittest.TestCase):
+    """Dashboard.tune: overenie hodnot na serveri a doladenie sendera, ktory prave nebezi."""
+
+    def setUp(self):
+        args = ws.argparse.Namespace(mode="demo", config_tx="config/demo_board1.toml",
+                                     config_rx="config/demo_board2.toml", tel_port=0)
+        self.dash = ws.Dashboard(args)
+
+    def tearDown(self):
+        self.dash.tel.close()
+
+    def test_sender_override_waits_for_next_start(self):
+        ok, res = self.dash.tune(1, {"kp_v_per_rpm": 0.005}, False)
+        self.assertTrue(ok, res)
+        self.assertEqual(self.dash.status()["tx"]["gains"]["kp_v_per_rpm"], 0.005)
+        for bad in ({"kp_v_per_rpm": 5.0}, {"limit": 1.0}, {"kp_v_per_rpm": float("nan")}, {"kp_v_per_rpm": "1"}, {}):
+            ok, _ = self.dash.tune(1, bad, False)
+            self.assertFalse(ok, bad)
+        ok, _ = self.dash.tune(1, {}, True)
+        self.assertTrue(ok)
+        self.assertEqual(self.dash.tx_overrides, {})
+
+    def test_receiver_needs_telemetry(self):
+        ok, res = self.dash.tune(2, {"kp_v_per_deg": 0.03}, False)
+        self.assertFalse(ok)
+        self.assertIn("telemetriu", res)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,11 @@
+import base64
 import json
 import math
 import socket
 import threading
 import time
 import unittest
+from array import array
 
 from kd240sync import config, motor as motor_mod, net, receiver, telemetry
 from kd240sync.__main__ import parse_overrides
@@ -108,10 +110,17 @@ class HubTests(unittest.TestCase):
         hold = int(0.1 * 2000)
         self.assertEqual(n, 1000 - hold)
         live = hub.take_live()
-        self.assertEqual(len(live["t"]), (1000 - hold) // 4)
-        self.assertAlmostEqual(live["t"][1] - live["t"][0], 0.002)
-        self.assertTrue(all(abs(e - 0.25) < 1e-6 for e in live["e"]))
-        self.assertTrue(all(abs(s - 2.0) < 1e-6 for s in live["skew"]))
+        n = 1000 - hold
+        self.assertEqual(live["n"], n)                  # plne rozlisenie 2 kHz, binarne
+        self.assertEqual(live["hz"], 2000.0)
+        self.assertEqual(live["t0"], 0.0)
+        dk = array("i", base64.b64decode(live["dk"]))
+        self.assertEqual(list(dk), list(range(n)))
+        e = array("f", base64.b64decode(live["c"]["e"]))
+        skew = array("f", base64.b64decode(live["c"]["skew"]))
+        self.assertEqual(len(e), n)
+        self.assertTrue(all(abs(v - 0.25) < 1e-4 for v in e))
+        self.assertTrue(all(abs(v - 2.0) < 1e-6 for v in skew))
         self.assertIsNone(hub.take_live())
         cap = hub.capture(0.1)
         self.assertEqual(len(cap["t"]), 200)

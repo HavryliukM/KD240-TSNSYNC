@@ -75,7 +75,7 @@ class TelemetrySender:
         self._send(json.dumps(d, separators=(",", ":"), default=str).encode())
 
     def poll_command(self):
-        """Prikaz z dashboardu ('reset', 'enable', 'disable') alebo None. Neblokuje."""
+        """Prikaz z dashboardu (reset, enable, disable, set <kluc> <hodnota>, defaults) alebo None. Neblokuje."""
         try:
             data, addr = self.sock.recvfrom(MAX_COMMAND)
         except (BlockingIOError, InterruptedError):

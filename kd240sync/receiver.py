@@ -5,7 +5,7 @@ import socket
 import threading
 import time
 
-from . import cogging, protocol, telemetry
+from . import cogging, protocol, telemetry, tuning
 from .angle import Unwrapper
 from . import safety
 from .config import Cfg
@@ -31,6 +31,9 @@ class RxThread(threading.Thread):
         self.latest = None          # (Packet, t_rx_mono_ns)
         self.rx = self.lost = self.reordered = self.bad = 0
         self.last_seq = -1
+        self.last_t_tx = 0          # cas odoslania posledneho prijateho paketu (hodiny sendera)
+        self.last_rx_mono = 0
+        self.stream = 0             # pocitadlo spusteni sendera (novy prud paketov od seq 0)
         self.lat_n = 0
         self.lat_sum = 0.0
         self.lat_min = math.inf
@@ -55,11 +58,17 @@ class RxThread(threading.Thread):
                 continue
             with self.lock:
                 if p.seq <= self.last_seq:
-                    self.reordered += 1
-                    continue
-                if self.last_seq >= 0 and p.seq > self.last_seq + 1:
+                    if not self._new_stream(p, t_mono):
+                        self.reordered += 1
+                        continue
+                    # sender bol znova spusteny (dashboard: STOP a znova Zapnut) a cisluje od 0;
+                    # bez tohto by dlho beziaci receiver vsetky dalsie pakety zahodil ako stare
+                    self.stream += 1
+                elif self.last_seq >= 0 and p.seq > self.last_seq + 1:
                     self.lost += p.seq - self.last_seq - 1
                 self.last_seq = p.seq
+                self.last_t_tx = p.t_tx_ns
+                self.last_rx_mono = t_mono
                 self.rx += 1
                 self.latest = (p, t_mono)
                 lat = (t_real - p.t_tx_ns) / 1e6      # ms; ma zmysel len pri synchronizovanych hodinach
@@ -69,9 +78,16 @@ class RxThread(threading.Thread):
                 self.lat_min = min(self.lat_min, lat)
                 self.lat_max = max(self.lat_max, lat)
 
+    def _new_stream(self, p, t_mono):
+        """Paket s nizsim seq je zaciatok noveho prudu (sender bol znova spusteny), nie oneskoreny paket, ak bol
+        odoslany neskor nez posledny prijaty (hodiny sendera idu dopredu, oneskoreny paket ma cas starsi) alebo
+        ak posledny paket prisiel pred viac nez 0,5 s (pre pripad, ze sa hodiny sendera medzitym posunuli dozadu;
+        novy start sendera trva dlhsie)."""
+        return p.t_tx_ns > self.last_t_tx or t_mono - self.last_rx_mono > 500_000_000
+
     def snapshot(self):
         with self.lock:
-            return self.latest, self.last_lat_ms
+            return self.latest, self.last_lat_ms, self.stream
 
 
 def make_controller(rc, sc=None):
@@ -171,6 +187,11 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
     g = sign * ratio
     sync = bool(rc.sync_clock)
     last_tel_ns = 0
+    stream = 0
+    tunable = rc.mode == "voltage_pd"
+    tune_msg = ""
+    tune_n = 0                  # pocet spracovanych prikazov doladenia (dashboard podla neho hlasi vysledok)
+    tune_batch = []             # vysledky prikazov z jedneho citania (viac zosilneni naraz)
 
     def tel_status():
         tel.status({"src": "rx", "state": state, "fault": fault_reason, "g": g,
@@ -178,11 +199,30 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
                     "overruns": loop.overruns, "max_jitter_us": loop.max_jitter_ns / 1e3,
                     "mode": str(rc.mode), "rate_hz": float(rc.rate_hz), "sample_hz": float(rc.sample_hz),
                     "max_error_deg": max_err, "timeout_ms": float(rc.timeout_ms), "sync_clock": sync,
-                    "tel_errors": tel.errors})
+                    "tel_errors": tel.errors, "restarts": rx.stream,
+                    "gains": tuning.gains(ctrl, tuning.RX_GAINS) if tunable else {},
+                    "gain_limits": {k: [lo, hi] for k, (_, lo, hi) in tuning.RX_GAINS.items()} if tunable else {},
+                    "tune_msg": tune_msg, "tune_n": tune_n})
 
     def command(cmd):
         """Prikaz z dashboardu. Ziadny prikaz sam motor neroztoci: RUN nastane len s cerstvymi paketmi."""
-        nonlocal state, fault_reason, out
+        nonlocal state, fault_reason, out, tune_n
+        if cmd.startswith("set ") or cmd == "defaults":
+            tune_n += 1
+            try:
+                if not tunable:
+                    raise tuning.TuneError(f"doladenie len v rezime voltage_pd (je {rc.mode})")
+                kind, key, value = tuning.parse(cmd)
+                if kind == "defaults":
+                    msg = tuning.defaults_rx(ctrl, make_controller(rc, cfg.safety))
+                else:
+                    msg = tuning.apply_rx(ctrl, key, value, rc.rate_hz, max_err, cfg.safety)
+            except tuning.TuneError as e:
+                msg = f"chyba: {e}"
+            tune_batch.append(msg)
+            if not quiet:
+                print(f"[receiver] doladenie: {msg}", flush=True)
+            return
         if cmd == "reset" and state == FAULT:
             state, fault_reason = WAIT, ""
         elif cmd == "disable" and state != OFF:
@@ -200,10 +240,21 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
     def control(now, t_ns, ms, local):
         """Jeden cyklus riadenia (rate_hz) s poslednym prijatym paketom."""
         nonlocal state, off_remote, off_local, out, ref, err_sq, err_n, err_max, fault_reason, last_print
-        snap, lat_ms = rx.snapshot()
+        nonlocal stream
+        snap, lat_ms, stream_now = rx.snapshot()
         rpm = guard.update(now / 1e9, ms.speed_rpm, local)
         if state in (FAULT, OFF):
+            stream = stream_now
             return
+        if stream_now != stream:
+            stream = stream_now
+            if state == RUN:                # novy prud bez medzery: znova zarovnat, nie pokracovat v starom
+                motor.stop()
+                ctrl.reset()
+                out = 0.0
+                state = WAIT
+                if not quiet:
+                    print("[receiver] sender spusteny znova -> nove zarovnanie", flush=True)
         fresh = False
         pkt = None
         age_ns = 0
@@ -278,13 +329,20 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
             if slog is not None:
                 slog.add(loop.k, t_ns, local, ms.speed_rpm, out, ref, off_remote, off_local, STATE_CODE[state])
             if tel is not None:
+                # latencia len pri cerstvych paketoch, inak by graf ukazoval posledny paket spred minut
+                lat = rx.last_lat_ms if now - rx.last_rx_mono <= timeout_ns else math.nan
                 tel.add(loop.k, local, ms.speed_rpm, out, loop.lag_us(t_ns) if sync else 0.0,
-                        off_local - g * off_remote, rx.last_lat_ms, STATE_CODE[state])
+                        off_local - g * off_remote, lat, STATE_CODE[state])
                 if t_ns - last_tel_ns >= telemetry.STATUS_PERIOD_S * 1e9:
                     last_tel_ns = t_ns
-                    cmd = tel.poll_command()
-                    if cmd:
+                    for _ in range(8):                  # viac prikazov naraz (napr. doladenie viacerych zosilneni)
+                        cmd = tel.poll_command()
+                        if not cmd:
+                            break
                         command(cmd)
+                    if tune_batch:
+                        tune_msg = "; ".join(tune_batch)
+                        tune_batch.clear()
                     tel_status()
     finally:
         try:

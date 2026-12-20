@@ -40,7 +40,7 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from kd240sync import config, telemetry  # noqa: E402
+from kd240sync import config, telemetry, tuning  # noqa: E402
 from web.hub import COLUMNS, STATE_NAMES, Hub  # noqa: E402
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -264,6 +264,12 @@ class Dashboard:
             ts = shutil.which("taskset")
             if ts and hasattr(os, "sched_getaffinity"):
                 tx_cmd = [ts, "-c", f"0-{os.cpu_count() - 1}"] + tx_cmd    # server je na jadre 0, sender nie
+        self.tx_cmd = tx_cmd
+        # doladenie sendera z dashboardu: plati pre beziaci sender a posiela sa aj pri dalsom zapnuti
+        # (--set speed_pi.kluc=hodnota), kym sa nevrati na hodnoty z konfiguracie
+        self.tx_overrides = {}
+        self.tx_tune_msg = ""
+        self.rx_tune_n = None
         self.sender = ManagedProc("Doska 1 (sender)", tx_cmd, self.events, ping_s=0.3,
                                   on_line=self._sender_line)
         self.receiver = None
@@ -315,6 +321,12 @@ class Dashboard:
         if "FAULT" in line:
             return                                  # porucha ide do udalosti zo stavu telemetrie
         line = line.replace("[sender] ", "")
+        if line.startswith("doladenie:"):
+            msg = line[len("doladenie:"):].strip()
+            with self.lock:
+                self.tx_tune_msg = msg
+            self.events.add("warn" if msg.startswith("chyba") else "info", "Doska 1: doladenie " + msg)
+            return
         if "Traceback" in line or "Error" in line:
             self.events.add("critical", "Doska 1: " + line)
         elif "[safety]" in line or "obmedzena" in line or "pozor" in line or "nepodarilo" in line:
@@ -334,6 +346,10 @@ class Dashboard:
             if self.sender.alive():
                 return True, "už beží"
             self.rpm_cmd = 0.0
+            sets = []
+            for k, v in sorted(self.tx_overrides.items()):
+                sets += ["--set", f"speed_pi.{k}={v!r}"]
+            self.sender.cmd = self.tx_cmd + sets
             self.sender.start()
             self.events.add("info", "Doska 1: zapínam pohon")
             return True, "zapína sa"
@@ -368,6 +384,47 @@ class Dashboard:
         self.events.add("info", f"Doska 2: {text}")
         return True, cmd
 
+    def tune(self, board, values, defaults):
+        """Doladenie zosilneni. board 1 = PI rychlosti sendera, 2 = PD polohy receivera.
+        values = {kluc: hodnota} (kluce ako v TOML), overene uz tu aj znova v procese."""
+        table = tuning.TX_GAINS if board == 1 else tuning.RX_GAINS
+        if not defaults:
+            if not values or len(values) > len(table):
+                return False, "Žiadne hodnoty na zmenu."
+            for k, v in values.items():
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                    return False, f"{k}: hodnota musí byť konečné číslo."
+                try:
+                    tuning._check(table, k, float(v))
+                except tuning.TuneError as e:
+                    return False, str(e)
+        cmds = ["defaults"] if defaults else [f"set {k} {float(v)!r}" for k, v in values.items()]
+        if board == 1:
+            if defaults:
+                self.tx_overrides.clear()
+            else:
+                self.tx_overrides.update({k: float(v) for k, v in values.items()})
+            if self.sender.alive():
+                for c in cmds:
+                    self.sender.send(c)
+                return True, "odoslané do dosky 1"
+            self.events.add("info", "Doska 1: doladenie sa použije pri zapnutí pohonu ("
+                            + ("hodnoty z konfigurácie" if defaults else
+                               ", ".join(f"{k} = {float(v):g}" for k, v in values.items())) + ")")
+            return True, "uložené pre ďalšie zapnutie"
+        for c in cmds:
+            if not self.tel.command(c):
+                return False, "Doska 2 neposiela telemetriu, príkaz sa nedá doručiť."
+        return True, "odoslané do dosky 2"
+
+    def _tx_gains(self, tx, alive):
+        if alive and tx.get("gains"):
+            return tx["gains"]
+        sp = self.cfg_tx.speed_pi
+        g = {k: float(sp[k]) for k in tuning.TX_GAINS}
+        g.update(self.tx_overrides)
+        return g
+
     # --- stav --------------------------------------------------------------------------------
     def status(self, track=False):
         """track: zapisuj zmeny stavu do udalosti (len ticker, aby sa udalosti neopakovali)."""
@@ -387,17 +444,25 @@ class Dashboard:
         rx_state = rx.get("state", "OFFLINE") if rx_age < TEL_TIMEOUT_S else "OFFLINE"
         if track:
             self._transitions(tx_state, tx, rx_state, rx)
+        tx_limits = {k: [lo, hi] for k, (_, lo, hi) in tuning.TX_GAINS.items()}
+        tx_tunable = str(self.cfg_tx.sender.mode) == "voltage_pi"
         return {
             "mode": self.mode,
             "limits": {"max_rpm": self.max_rpm, "ramp_rpm_s": self.ramp},
             "tx": {"state": tx_state, "fault": tx.get("fault", ""), "rpm_set": tx.get("rpm_set", 0.0) if alive else 0.0,
                    "rpm_ref": tx.get("rpm_ref"), "overruns": tx.get("overruns"),
                    "max_jitter_us": tx.get("max_jitter_us"), "rate_hz": tx.get("rate_hz"),
-                   "sample_hz": tx.get("sample_hz"), "ctrl": tx.get("mode")},
+                   "sample_hz": tx.get("sample_hz"), "ctrl": tx.get("mode"),
+                   "gains": self._tx_gains(tx, alive) if tx_tunable else {},
+                   "gain_limits": tx_limits if tx_tunable else {},
+                   "overrides": dict(self.tx_overrides), "tune_msg": self.tx_tune_msg},
             "rx": {"state": rx_state, "fault": rx.get("fault", ""), "rx": rx.get("rx"), "lost": rx.get("lost"),
                    "reordered": rx.get("reordered"), "overruns": rx.get("overruns"),
                    "max_jitter_us": rx.get("max_jitter_us"), "rate_hz": rx.get("rate_hz"),
-                   "max_error_deg": rx.get("max_error_deg"), "ctrl": rx.get("mode")},
+                   "max_error_deg": rx.get("max_error_deg"), "ctrl": rx.get("mode"), "g": rx.get("g"),
+                   "restarts": rx.get("restarts"),
+                   "gains": (rx.get("gains") or {}) if rx_state != "OFFLINE" else {},
+                   "gain_limits": rx.get("gain_limits") or {}, "tune_msg": rx.get("tune_msg", "")},
         }
 
     def _transitions(self, tx_state, tx, rx_state, rx):
@@ -418,6 +483,12 @@ class Dashboard:
             if msg and not (rx_state == "OFFLINE" and self.rx_state_prev is None):
                 self.events.add(*msg)
             self.rx_state_prev = rx_state
+        n = rx.get("tune_n")
+        if n is not None and n != self.rx_tune_n:
+            if self.rx_tune_n is not None and n > self.rx_tune_n and rx.get("tune_msg"):
+                m = rx["tune_msg"]
+                self.events.add("warn" if "chyba" in m else "info", "Doska 2: doladenie " + m)
+            self.rx_tune_n = n
 
     # --- vysielanie do prehliadacov ----------------------------------------------------------
     def _ticker(self):
@@ -612,6 +683,14 @@ class Handler(BaseHTTPRequestHandler):
                 ok, res = dash.estop()
             elif path == "/api/rx":
                 ok, res = dash.rx_command(str(body.get("cmd", "")))
+            elif path == "/api/tune":
+                board = body.get("board")
+                if board not in (1, 2) or isinstance(board, bool):
+                    raise ValueError("board musí byť 1 alebo 2")
+                values = body.get("set") or {}
+                if not isinstance(values, dict):
+                    raise ValueError("set musí byť objekt")
+                ok, res = dash.tune(board, values, bool(body.get("defaults")))
             else:
                 self._send(404, {"ok": False, "error": "nenajdene"})
                 return

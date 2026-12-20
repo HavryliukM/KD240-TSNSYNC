@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from . import cogging, protocol, safety, telemetry
+from . import cogging, protocol, safety, telemetry, tuning
 from .angle import Unwrapper
 from .controller import RampLimiter, SpeedPI
 from .timing import PeriodicLoop, SampleLog, sampling
@@ -20,7 +20,8 @@ TX_SAMPLE_COLUMNS = [("k", "q"), ("t_ns", "q"), ("theta_deg", "d"), ("speed_rpm"
 
 
 def stdin_commands(q: "queue.SimpleQueue", stop_event: threading.Event, eof_stop: bool = False):
-    """Cita prikazy z terminalu: 'rpm 500', 'stop', 'quit', 'ping' (watchdog dashboardu).
+    """Cita prikazy z terminalu: 'rpm 500', 'stop', 'quit', 'ping' (watchdog dashboardu),
+    'set <kluc> <hodnota>' a 'defaults' (doladenie regulatora, kd240sync/tuning.py).
 
     eof_stop: koniec vstupu (napr. padol dashboard, ktory sender spustil) motor zastavi.
     """
@@ -38,11 +39,13 @@ def stdin_commands(q: "queue.SimpleQueue", stop_event: threading.Event, eof_stop
             q.put(("rpm", 0.0))
         elif cmd == "ping":
             q.put(("ping", 0.0))
+        elif cmd in ("set", "defaults"):
+            q.put(("tune", " ".join(p.lower() for p in parts)))
         elif cmd in ("quit", "exit", "q"):
             stop_event.set()
             return
         else:
-            print("prikazy: rpm <cislo> | stop | quit")
+            print("prikazy: rpm <cislo> | stop | set <kluc> <hodnota> | defaults | quit")
     if eof_stop:
         print("[sender] koniec vstupu -> stop", flush=True)
         stop_event.set()
@@ -82,13 +85,18 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False, watchdog_s=0.0
     sync = bool(sc.sync_clock)
     last_tel = 0.0
     last_cmd = t0
+    tune_msg = ""
 
     def tel_status(state):
         tel.status({"src": "tx", "state": state, "fault": fault, "rpm_set": rpm_set, "rpm_ref": ramp.value,
                     "seq": seq, "overruns": loop.overruns, "max_jitter_us": loop.max_jitter_ns / 1e3,
                     "mode": mode, "rate_hz": float(sc.rate_hz), "sample_hz": float(sc.sample_hz),
                     "max_rpm": float(sc.max_rpm), "ramp_rpm_s": float(sc.ramp_rpm_s), "sync_clock": sync,
-                    "tel_errors": tel.errors})
+                    "tel_errors": tel.errors,
+                    "gains": tuning.gains(pi, tuning.TX_GAINS) if pi is not None else {},
+                    "gain_limits": ({k: [lo, hi] for k, (_, lo, hi) in tuning.TX_GAINS.items()}
+                                    if pi is not None else {}),
+                    "tune_msg": tune_msg})
 
     motor.open()
     try:
@@ -113,6 +121,9 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False, watchdog_s=0.0
                 if kind == "rpm":
                     rpm_set = _clamp_rpm(val, sc, quiet)
                     ramp.set_target(rpm_set)
+                elif kind == "tune":
+                    tune_msg = _tune(pi, sp, val)
+                    print(f"[sender] doladenie: {tune_msg}", flush=True)
             if watchdog_s and time.monotonic() - last_cmd > watchdog_s:
                 fault = f"watchdog: dashboard {watchdog_s:.1f} s neposlal prikaz"
                 if not quiet:
@@ -178,6 +189,18 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False, watchdog_s=0.0
     stats["fault"] = fault
     stats["speed_glitches"] = guard.glitches
     return stats
+
+
+def _tune(pi, sp, cmd):
+    try:
+        if pi is None:
+            raise tuning.TuneError("doladenie len v rezime voltage_pi")
+        kind, key, value = tuning.parse(cmd)
+        if kind == "defaults":
+            return tuning.defaults_tx(pi, sp)
+        return tuning.apply_tx(pi, key, value)
+    except tuning.TuneError as e:
+        return f"chyba: {e}"
 
 
 def _clamp_rpm(rpm, sc, quiet):

@@ -367,13 +367,13 @@ Zobrazí sa interaktívny prompt `[motor_cli]`:
 Dashboard ([`web/server.py`](web/server.py), [`web/static/`](web/static/)) ovláda pohon dosky 1 z prehliadača a ako osciloskop zobrazuje, ako presne motor dosky 2 sleduje motor dosky 1. Nemá vlastné riadiace slučky: spúšťa ten istý sender ako príkazový riadok a zobrazuje telemetriu, ktorú sender aj receiver posielajú po UDP. V prehliadači je teda presne to, čo beží pri meraniach. Nepotrebuje žiadne knižnice navyše, stačí štandardná knižnica Pythonu.
 
 ```
-doska 1                                              doska 2
-┌──────────────────────────────┐   TSN (VLAN 20)    ┌──────────────────────────────┐
-│ web.server (jadro 0)         │ ◄── telemetria ──── │ kd240sync receiver (--rt)    │
-│  ├─ sender (--rt, podproces) │ ─── pakety 500 Hz ─► │  voltage_pd, motor 2         │
-│  │   stdin: rpm / ping / quit│ ─── reset/enable ──► │  scripts/run_dashboard_      │
-│  └─ telemetria 127.0.0.1:5010│                      │          receiver.sh         │
-└──────────────┬───────────────┘                      └──────────────────────────────┘
+doska 1                                                 doska 2
+┌───────────────────────────────┐    TSN (VLAN 20)     ┌──────────────────────────────┐
+│ web.server (jadro 0)          │ ◄─── telemetria ──── │ kd240sync receiver (--rt)    │
+│  ├─ sender (--rt, podproces)  │ ─── pakety 500 Hz ─► │  voltage_pd, motor 2         │
+│  │   stdin: rpm/set/ping/quit │ ─ reset/enable/set ► │  scripts/run_dashboard_      │
+│  └─ telemetria 127.0.0.1:5010 │                      │          receiver.sh         │
+└──────────────┬────────────────┘                      └──────────────────────────────┘
                │ HTTP + Server-Sent Events (Tailscale)
             prehliadač
 ```
@@ -400,22 +400,44 @@ Pohon sa zapína v dashboarde tlačidlom **Zapnúť pohon**: vtedy sa spustí se
 - **Žiadaná rýchlosť:** číslo alebo posuvník, odošle sa Enterom alebo tlačidlom Použiť. Rýchle hodnoty (−200 až 400, 0) sa použijú hneď. Zmena ide cez rampu senderu (`ramp_rpm_s`), limit je `sender.max_rpm`.
 - **STOP** (aj kláves **Esc**): okamžite vypne sender a pošle doske 2 príkaz `disable`, takže oba motory sa uvoľnia. Sledovanie sa potom znova zapína tlačidlom na karte dosky 2.
 - **Doska 2:** uvoľniť motor 2 alebo zapnúť sledovanie (`disable` / `enable`) a reset poruchy. Žiadny príkaz motor 2 sám neroztočí, riadi sa len podľa paketov zo sendera.
+- **Opakované zapnutie:** receiver na doske 2 beží stále. Každý nový sender čísluje pakety od 0, preto receiver paket s nižším číslom berie ako začiatok nového prúdu, ak bol odoslaný neskôr než posledný prijatý (hodiny sendera) alebo ak pakety 0,5 s neprišli. Oneskorený paket starého prúdu ostáva odmietnutý. Do 20. 12. 2026 receiver po prvom STOP všetky ďalšie pakety zahodil ako „mimo poradia“ a motor 2 sa už nerozbehol. Počet spustení sendera je na karte Sieť.
+
+### Doladenie regulátorov
+
+Karta **Doladenie regulátorov** mení zosilnenia za behu, bez reštartu ([`kd240sync/tuning.py`](kd240sync/tuning.py)).
+
+| Doska | Regulátor | Zosilnenia (kľúče ako v TOML) |
+|---|---|---|
+| 1 | PI rýchlosti, `[speed_pi]` | `kp_v_per_rpm`, `ki_v_per_rpm_s`, `kff_v_per_rpm`, `kfc_v` |
+| 2 | PD polohy, `[receiver.voltage_pd]` | `kp_v_per_deg`, `kd_v_per_dps`, `ki_v_per_deg_s`, `kff_v_per_dps`, `kaff_v_per_dps2`, `kfc_v` |
+
+- **Prenos:** doska 1 dostane príkaz `set <kľúč> <hodnota>` na štandardný vstup sendera, doska 2 rovnaký príkaz po UDP (ako `reset` / `enable`). `defaults` vráti hodnoty z konfigurácie.
+- **Overenie:** každý kľúč má pevný rozsah (server aj doska ho overia). Kp, Kd a Ki dosky 2 musia navyše prejsť tou istou kontrolou robustnej stability ako pri štarte (`safety.clamp_gains` s modelom Ka_v). Nestabilnú kombináciu doska 2 odmietne a ponechá posledné platné hodnoty; správa navrhne bezpečné hodnoty.
+- **Platnosť:** zmena dosky 1 sa pri vypnutom pohone uloží a použije pri ďalšom zapnutí (`--set speed_pi.…`). Zmena dosky 2 platí, kým beží receiver. Natrvalo treba hodnoty prepísať do `config/board1.toml` alebo `config/board2.toml`; karta ich ukáže ako hotový TOML.
 
 ### Osciloskop
 
-Štyri grafy so spoločnou časovou osou. Vzorky oboch dosiek sa spájajú podľa čísla vzorky `k` na mriežke času PTP, rovnako ako v `tools/sync_compare.py`.
+Štyri grafy so spoločnou časovou osou v milisekundách. Vzorky oboch dosiek sa spájajú podľa čísla vzorky `k` na mriežke času PTP, rovnako ako v `tools/sync_compare.py`. Prehliadač dostáva všetky vzorky (2 kHz, teda každých 0,5 ms) a drží posledných 30 s.
 
 | Graf | Obsah |
 |---|---|
 | Otáčky | žiadaná (po rampe), motor 1, motor 2 [ot/min] |
-| Synchronizačná chyba | θ₂ − θ₁ po zarovnaní [°], len keď doska 2 sleduje |
+| Odchýlka polohy | θ₂ − θ₁ po zarovnaní [°], alebo prepočítaná na čas [ms] = odchýlka / rýchlosť motora 1 (nad 20 ot/min). Záporná = motor 2 zaostáva. Sivé pásmo ±0,5° je rozlíšenie snímača (knižnica AMD dáva celé stupne). |
+| Časovanie | latencia siete (odoslanie na doske 1 → príjem na doske 2) [ms] alebo posun okamihov vzorky doska 2 − doska 1 [µs] |
 | Napätie Vq | výstup regulátorov oboch dosiek [V] |
-| Časový posun vzoriek | okamih vzorky doska 2 − doska 1 pre to isté `k` [µs] |
 
-- **Živý obraz** ide s frekvenciou 500 Hz (každá 4. vzorka). **Zachytiť 2 kHz** načíta zobrazené okno v plnom rozlíšení zo servera, ktorý drží posledných 30 s.
-- **Zachytiť pri zmene** funguje ako jednorazový spúšťač: pri najbližšej zmene žiadanej rýchlosti zachytí okno (25 % pred zmenou, 75 % po nej) a zastaví obraz.
-- V pozastavenom alebo zachytenom obraze: koliesko myši je zoom, ťahanie posúva, dvojklik vráti celé okno. Kurzor ukazuje hodnoty všetkých kanálov v danom okamihu.
-- Tabuľka **Merania** (posledná hodnota, priemer, min, max) a **RMS synchronizačnej chyby** sa počítajú zo zobrazeného okna. **Export CSV** uloží zobrazené okno.
+- **Časová základňa** 100 ms až 10 s. Do 2,5 s je os v ms. V živom obraze je 0 najnovšia vzorka (asi 0,15 s za skutočnosťou: server čaká na dávky z oboch dosiek).
+- **Vyhladenie** (predvolene 10 ms) je centrovaný kĺzavý priemer, takže nepridáva oneskorenie. Rýchlosť z knižnice AMD má pri 2 kHz šum ±15 ot/min, bez vyhladenia je z nej pás. Žiadaná a latencia sa nevyhladzujú.
+- **Odozva na zmenu rýchlosti:** prehliadač sám nájde každú zmenu žiadanej rýchlosti a po ustálení (0,6 s bez zmeny) vyhodnotí pre oba motory:
+  - oneskorenie za žiadanou: o koľko ms neskôr motor prešiel 50 % zmeny,
+  - nábeh 10 až 90 %, prekmit a čas ustálenia do ±5 % zmeny (aspoň ±5 ot/min),
+  - posun motora 2 voči motoru 1 podľa rýchlosti (prechod 50 %) aj podľa polohy (priemer odchýlky / rýchlosť počas zmeny),
+  - najväčšiu odchýlku polohy počas zmeny v ° a v ms.
+
+  Rýchlosti sú pri tom vyhladené 10 ms a prechod úrovne musí trvať aspoň 5 ms, aby ho nespustil šum. **Zobraziť v grafe** ukáže zmenu s vyznačenými prechodmi 50 % a pásmom ustálenia, **Zastaviť pri zmene** to urobí pri najbližšej zmene samo.
+- **Zastaviť:** obraz sa zastaví (k dispozícii je celých 30 s). Klik položí kurzor A, druhý klik kurzor B a lišta ukáže Δt v ms. Koliesko myši je zoom, ťahanie posúva, dvojklik vráti celé okno.
+- Karta **Synchronizácia** počíta z okna (živý obraz aspoň posledné 2 s): RMS a maximum odchýlky polohy zo surových vzoriek, priemerný posun motora 2 v ms, latenciu p50 / p99 / max (jedna hodnota na paket) a posun vzoriek RMS.
+- **Export CSV** uloží zobrazené okno v plnom rozlíšení, čas v ms od nuly osi.
 - Ak je v okne viac bodov než pixelov, graf kreslí minimum a maximum každého stĺpca pixelov, takže krátke špičky nezmiznú.
 - Farby radov sú overené na rozlíšiteľnosť pri poruchách farbocitu. Stavové farby (zelená, oranžová, červená) sú vyhradené pre stav a vždy majú ikonu a text. Svetlá téma sa zapína tlačidlom vedľa STOP.
 
@@ -423,19 +445,20 @@ Pohon sa zapína v dashboarde tlačidlom **Zapnúť pohon**: vtedy sa spustí se
 
 Modul [`kd240sync/telemetry.py`](kd240sync/telemetry.py) zapína kľúč `telemetry_addr = "ip:port"` v sekcii `[sender]` alebo `[receiver]`. Dashboard ho nastaví sám cez `--set`.
 
-- **Vzorky:** každá vzorka (2 kHz) sa zapíše do dávky a 20 vzoriek ide jedným datagramom.
+- **Vzorky:** každá vzorka (2 kHz) sa zapíše do dávky a 20 vzoriek ide jedným datagramom. Server ich do prehliadača posiela binárne (stĺpce float32 v base64), aby na doske 1 nezaťažoval jadro 0 formátovaním tisícov čísel. Latencia sa posiela len pri čerstvých paketoch, inak je prázdna.
   - Sender posiela `k, θ, otáčky, u, žiadaná, posun`.
   - Receiver posiela `k, θ, otáčky, u, posun, d_off, latencia, stav`.
 - **Stav:** 4× za sekundu ide stav ako JSON.
 - **Bez vplyvu na riadenie:** odoslanie je neblokujúce a chyby siete sa len započítajú.
-- **Príkazy pre receiver:** receiver pri odoslaní stavu prečíta príkaz (`reset`, `enable`, `disable`), ale len z adresy, kam posiela telemetriu.
+- **Príkazy pre receiver:** receiver pri odoslaní stavu prečíta až 8 príkazov (`reset`, `enable`, `disable`, `set <kľúč> <hodnota>`, `defaults`), ale len z adresy, kam posiela telemetriu.
 
 Synchronizačná chyba vzorky `k` je `e = θ₂ − d_off − g·θ₁`, kde `g = direction · ratio` a `d_off = off_local − g·off_remote` je posun zo zarovnania pri prechode do RUN.
 
 ### Bezpečnosť a obmedzenia
 
 - **Prihlásenie:** všetky požiadavky okrem prihlasovacej stránky vyžadujú cookie s tokenom (HttpOnly, SameSite=Strict, porovnanie v konštantnom čase).
-- **Ochrana POST:** POST musí mať `Content-Type: application/json` a `Origin` zhodný s `Host`. Hodnoty sa overujú (rpm musí byť konečné číslo, orezáva sa na `max_rpm`).
+- **Ochrana POST:** POST musí mať `Content-Type: application/json` a `Origin` zhodný s `Host`. Hodnoty sa overujú (rpm musí byť konečné číslo, orezáva sa na `max_rpm`; zosilnenia len zo zoznamu a v pevnom rozsahu).
+- **Doladenie a bezpečnosť:** kto má prístup k dashboardu, môže meniť zosilnenia. Rozsahy a kontrola stability zabránia zjavne nestabilným hodnotám, ale nie zlému naladeniu v rámci rozsahu: pri ladení treba mať vypínač 24 V po ruke. Príkazy pre dosku 2 prijíma receiver len z IP adresy dosky 1 a bez overenia obsahu správy kryptograficky; spolieha sa na to, že linka TSN je priame prepojenie dosiek.
 - **Hlavičky:** stránka má prísnu Content-Security-Policy bez inline skriptov. Text zo servera ide do stránky len cez `textContent`.
 - **Bez TLS:** prevádzka nie je šifrovaná. Dashboard počúva len na Tailscale adrese dosky (šifrovaný tunel), alebo s `HOST=127.0.0.1` cez SSH tunel. Na verejnú sieť nepatrí.
 - **Root:** server na doske beží ako root (knižnica motora, SCHED_FIFO pre sender). Sám beží na jadre 0, sender cez `taskset` na jadrách 1 až 3.
