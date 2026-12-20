@@ -12,7 +12,11 @@ import time
 from . import cogging, protocol, safety
 from .angle import Unwrapper
 from .controller import RampLimiter, SpeedPI
-from .timing import PeriodicLoop
+from .timing import PeriodicLoop, SampleLog, sampling
+
+# stlpce zaznamu vzoriek sendera (sample_log_path)
+TX_SAMPLE_COLUMNS = [("k", "q"), ("t_ns", "q"), ("theta_deg", "d"), ("speed_rpm", "d"), ("u", "d"),
+                     ("rpm_ref", "d"), ("rpm_set", "d")]
 
 
 def stdin_commands(q: "queue.SimpleQueue", stop_event: threading.Event):
@@ -40,7 +44,9 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
     sc = cfg.sender
     peer = (cfg.network.peer_ip, int(cfg.network.port))
     period = 1.0 / float(sc.rate_hz)
-    loop = PeriodicLoop(period, float(sc.spin_us) / 1e6)
+    div, _ = sampling(sc.rate_hz, sc.sample_hz)      # vzorky na cyklus riadenia; sender riadi vo vzorke k % div == 0
+    loop = PeriodicLoop(period / div, float(sc.spin_us) / 1e6, bool(sc.sync_clock))
+    slog = SampleLog(TX_SAMPLE_COLUMNS) if sc.sample_log_path else None
     unw = Unwrapper()
     log = []
     rpm_set = 0.0
@@ -71,6 +77,13 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
             ramp.set_target(rpm_set)
         while not stop_event.is_set():
             loop.wait()
+            t_ns = time.time_ns()
+            ms = motor.read()
+            theta = unw.update(ms.theta_deg)
+            if loop.k % div:                            # len vzorka, riadenie a paket az v dalsom cykle
+                if slog is not None:
+                    slog.add(loop.k, t_ns, theta, ms.speed_rpm, out, ramp.value, rpm_set)
+                continue
             while commands is not None and not commands.empty():
                 kind, val = commands.get()
                 if kind == "rpm":
@@ -78,8 +91,6 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
                     ramp.set_target(rpm_set)
             if pi is None and ramp.value != ramp.target:
                 motor.set_speed_rpm(ramp.update(period))
-            ms = motor.read()
-            theta = unw.update(ms.theta_deg)
             rpm = guard.update(time.monotonic(), ms.speed_rpm, theta)
             if abs(rpm) > overspeed:
                 fault = f"prekrocena rychlost {rpm:.0f} rpm > {overspeed:.0f} rpm"
@@ -89,12 +100,14 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
             if pi is not None:
                 out = pi.update(ramp.update(period), rpm, period, cog(ms.theta_deg) if cog else 0.0)
                 motor.set_voltage_v(out)
-            pkt = protocol.Packet(seq, time.time_ns(), theta, rpm,
+            pkt = protocol.Packet(seq, time.time_ns(), theta, rpm,     # cas odoslania (lat_ms receivera)
                                   protocol.FLAG_VALID)
             sock.sendto(protocol.pack(pkt), peer)
             seq += 1
             if sc.log_path:
                 log.append((time.monotonic() - t0, pkt.seq, rpm_set, ramp.value, theta, ms.speed_rpm, out))
+            if slog is not None:
+                slog.add(loop.k, t_ns, theta, ms.speed_rpm, out, ramp.value, rpm_set)
             now = time.monotonic()
             if not quiet and now - last_print >= 1.0:
                 last_print = now
@@ -119,8 +132,11 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
                 w = csv.writer(f)
                 w.writerow(["t_s", "seq", "rpm_set", "rpm_ref", "theta_deg", "speed_rpm", "u"])
                 w.writerows(log)
+        if slog is not None and slog.n:
+            slog.write_csv(sc.sample_log_path)
     stats = loop.stats()
     stats["sent"] = seq
+    stats["samples"] = slog.n if slog is not None else 0
     stats["fault"] = fault
     stats["speed_glitches"] = guard.glitches
     return stats

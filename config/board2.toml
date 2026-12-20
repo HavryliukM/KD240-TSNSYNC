@@ -19,6 +19,9 @@ timeout_ms = 50
 direction = 1                # ak sa motor 2 tociv opacnom smere, daj -1 (najprv s malym momentom!)
 ratio = 1.0
 max_error_deg = 60
+sample_hz = 2000             # synchronizovane vzorkovanie ako v board1.toml
+sync_clock = true
+control_phase_ms = 1.0       # riadenie 1 ms po odoslani paketu senderom (oneskorenie siete ~0.1 az 0.4 ms)
 mode = "voltage_pd"          # kModeTorque tika po 0.5 s a nejde na polohovu regulaciu, pozri IMPROVMENTS.md
 log_path = "receiver_log.csv"
 

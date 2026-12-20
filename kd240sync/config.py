@@ -62,6 +62,12 @@ DEFAULTS = {
         "min_rpm_warn": 250.0,    # pod tuto rychlost sa motor nemusi rozbehnut
         "spin_us": 0,
         "log_path": "",
+        # Synchronizovane vzorkovanie (poziadavka veduceho 3. 11. 2026): poloha a rychlost motora sa citaju
+        # s frekvenciou sample_hz (celociselny nasobok rate_hz, 0 = len s riadenim) a s sync_clock na mriezke
+        # CLOCK_REALTIME, ktora je pri PTP rovnaka na oboch doskach. Vzorky idu do sample_log_path (CSV).
+        "sample_hz": 0.0,
+        "sync_clock": False,
+        "sample_log_path": "",
     },
     "speed_pi": {
         # Vlastny regulator rychlosti cez napatie (controller.SpeedPI), lebo rezim Speed kniznice AMD ma
@@ -88,6 +94,12 @@ DEFAULTS = {
         "spin_us": 0,
         "log_path": "",
         "status_period_s": 1.0,
+        "sample_hz": 0.0,         # ako v [sender]
+        "sync_clock": False,
+        "sample_log_path": "",
+        # Pri sync_clock riadi receiver o tolko neskor nez sender posiela (na mriezke vzoriek), aby pouzil
+        # cerstvy paket: jednosmerne oneskorenie je ~0.1 az 0.4 ms (20. 12. 2026). Bez sample_hz sa nepouzije.
+        "control_phase_ms": 1.0,
         # Zosilnenia musia prejst overenim stability v kd240sync/safety.py (inak sa znizia).
         # Kp = moment [A] na stupen chyby; Kd = tlmenie na rychlostnu chybu
         # Na realnej doske zacni s kp 0.011 a kd 0.00045

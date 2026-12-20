@@ -10,9 +10,14 @@ from .angle import Unwrapper
 from . import safety
 from .config import Cfg
 from .controller import SpeedP, TorquePD
-from .timing import PeriodicLoop
+from .timing import PeriodicLoop, SampleLog, sampling
 
 WAIT, RUN, FAULT = "WAIT", "RUN", "FAULT"
+STATE_CODE = {WAIT: 0, RUN: 1, FAULT: 2}
+# stlpce zaznamu vzoriek receivera (sample_log_path); off_* su posuny zo zarovnania pri prechode do RUN:
+# synchronizacna chyba = theta_deg - (off_local + direction * ratio * (theta sendera - off_remote))
+RX_SAMPLE_COLUMNS = [("k", "q"), ("t_ns", "q"), ("theta_deg", "d"), ("speed_rpm", "d"), ("u", "d"),
+                     ("ref_deg", "d"), ("off_remote", "d"), ("off_local", "d"), ("state", "b")]
 
 
 class RxThread(threading.Thread):
@@ -116,6 +121,9 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
     rc = cfg.receiver
     period = 1.0 / float(rc.rate_hz)
     dt = period
+    # vzorky na cyklus riadenia a posun riadenia vo vzorkach: sender posiela vo vzorke k % div == 0,
+    # receiver riadi vo vzorke k % div == phase (pri sync_clock o control_phase_ms neskor, s cerstvym paketom)
+    div, phase = sampling(rc.rate_hz, rc.sample_hz, rc.control_phase_ms if rc.sync_clock else 0.0)
     timeout_ns = int(float(rc.timeout_ms) * 1e6)
     sign = 1.0 if int(rc.direction) >= 0 else -1.0
     ratio = float(rc.ratio)
@@ -128,85 +136,99 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
     voltage_mode = rc.mode == "voltage_pd"
     torque_mode = rc.mode == "torque_pd" or voltage_mode     # PD regulator s vystupom v A alebo vo V
     unw = Unwrapper()
-    loop = PeriodicLoop(period, float(rc.spin_us) / 1e6)
+    loop = PeriodicLoop(period / div, float(rc.spin_us) / 1e6, bool(rc.sync_clock))
+    slog = SampleLog(RX_SAMPLE_COLUMNS) if rc.sample_log_path else None
     rx = RxThread(sock, stop_event)
     log = []
     state = WAIT
     off_remote = off_local = 0.0
+    out = ref = 0.0
     err_sq = 0.0
     err_n = 0
     err_max = 0.0
     fault_reason = ""
     t0 = time.monotonic()
     last_print = t0
+
+    def control(now, ms, local):
+        """Jeden cyklus riadenia (rate_hz) s poslednym prijatym paketom."""
+        nonlocal state, off_remote, off_local, out, ref, err_sq, err_n, err_max, fault_reason, last_print
+        snap, lat_ms = rx.snapshot()
+        rpm = guard.update(now / 1e9, ms.speed_rpm, local)
+        if state == FAULT:
+            return
+        fresh = False
+        pkt = None
+        age_ns = 0
+        if snap is not None:
+            pkt, t_rx = snap
+            age_ns = now - t_rx
+            fresh = (not pkt.stop) and age_ns <= timeout_ns
+        if not fresh:
+            if state == RUN:
+                motor.stop()
+                ctrl.reset()
+                out = 0.0
+                state = WAIT
+                if not quiet:
+                    print("[receiver] pakety nepridu / STOP -> motor uvolneny", flush=True)
+            return
+        age_s = age_ns / 1e9
+        remote = pkt.theta_deg + pkt.omega_rpm * 6.0 * age_s   # extrapolacia o vek paketu
+        if state == WAIT:
+            off_remote, off_local = remote, local                # zarovnanie bez skoku
+            ctrl.reset()
+            sup.reset()
+            state = RUN
+            if not quiet:
+                print("[receiver] RUN (zarovnane)", flush=True)
+        ref = off_local + sign * ratio * (remote - off_remote)
+        w_ref = sign * ratio * pkt.omega_rpm * 6.0
+        err = ref - local
+        if torque_mode:
+            out = ctrl.update(err, w_ref - rpm * 6.0, dt, w_ref,
+                              cog(ms.theta_deg) if cog else 0.0)
+        else:
+            out = ctrl.update(err, w_ref, dt)
+        reason = sup.check(now / 1e9, err, out, getattr(ctrl, "limit", 0.0), rpm)
+        if reason:
+            motor.stop()
+            out = 0.0
+            state = FAULT
+            fault_reason = reason
+            if not quiet:
+                print(f"[receiver] FAULT: {fault_reason}", flush=True)
+            return
+        if voltage_mode:
+            motor.set_voltage_v(out)
+        elif torque_mode:
+            motor.set_torque_a(out)
+        else:
+            motor.set_speed_rpm(out)
+        err_sq += err * err
+        err_n += 1
+        err_max = max(err_max, abs(err))
+        if rc.log_path:
+            log.append((time.monotonic() - t0, state, pkt.seq, ref, local, err, out,
+                        age_s * 1e3, lat_ms))
+        tnow = time.monotonic()
+        if not quiet and tnow - last_print >= float(rc.status_period_s):
+            last_print = tnow
+            print(f"[receiver] {state} seq={pkt.seq} chyba={err:+.2f} deg "
+                  f"vystup={out:+.3f} vek={age_s*1e3:.1f} ms strat={rx.lost}", flush=True)
+
     motor.open()
     rx.start()
     try:
         while not stop_event.is_set():
             now = loop.wait()
-            snap, lat_ms = rx.snapshot()
+            t_ns = time.time_ns()
             ms = motor.read()
             local = unw.update(ms.theta_deg)
-            rpm = guard.update(now / 1e9, ms.speed_rpm, local)
-            if state == FAULT:
-                continue
-            fresh = False
-            pkt = None
-            age_ns = 0
-            if snap is not None:
-                pkt, t_rx = snap
-                age_ns = now - t_rx
-                fresh = (not pkt.stop) and age_ns <= timeout_ns
-            if not fresh:
-                if state == RUN:
-                    motor.stop()
-                    ctrl.reset()
-                    state = WAIT
-                    if not quiet:
-                        print("[receiver] pakety nepridu / STOP -> motor uvolneny", flush=True)
-                continue
-            age_s = age_ns / 1e9
-            remote = pkt.theta_deg + pkt.omega_rpm * 6.0 * age_s   # extrapolacia o vek paketu
-            if state == WAIT:
-                off_remote, off_local = remote, local                # zarovnanie bez skoku
-                ctrl.reset()
-                sup.reset()
-                state = RUN
-                if not quiet:
-                    print("[receiver] RUN (zarovnane)", flush=True)
-            ref = off_local + sign * ratio * (remote - off_remote)
-            w_ref = sign * ratio * pkt.omega_rpm * 6.0
-            err = ref - local
-            if torque_mode:
-                out = ctrl.update(err, w_ref - rpm * 6.0, dt, w_ref,
-                                  cog(ms.theta_deg) if cog else 0.0)
-            else:
-                out = ctrl.update(err, w_ref, dt)
-            reason = sup.check(now / 1e9, err, out, getattr(ctrl, "limit", 0.0), rpm)
-            if reason:
-                motor.stop()
-                state = FAULT
-                fault_reason = reason
-                if not quiet:
-                    print(f"[receiver] FAULT: {fault_reason}", flush=True)
-                continue
-            if voltage_mode:
-                motor.set_voltage_v(out)
-            elif torque_mode:
-                motor.set_torque_a(out)
-            else:
-                motor.set_speed_rpm(out)
-            err_sq += err * err
-            err_n += 1
-            err_max = max(err_max, abs(err))
-            if rc.log_path:
-                log.append((time.monotonic() - t0, state, pkt.seq, ref, local, err, out,
-                            age_s * 1e3, lat_ms))
-            tnow = time.monotonic()
-            if not quiet and tnow - last_print >= float(rc.status_period_s):
-                last_print = tnow
-                print(f"[receiver] {state} seq={pkt.seq} chyba={err:+.2f} deg "
-                      f"vystup={out:+.3f} vek={age_s*1e3:.1f} ms strat={rx.lost}", flush=True)
+            if (loop.k - phase) % div == 0:
+                control(now, ms, local)
+            if slog is not None:
+                slog.add(loop.k, t_ns, local, ms.speed_rpm, out, ref, off_remote, off_local, STATE_CODE[state])
     finally:
         try:
             motor.stop()
@@ -218,6 +240,8 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
                 w.writerow(["t_s", "state", "seq", "ref_deg", "local_deg", "err_deg",
                             "output", "age_ms", "lat_ms"])
                 w.writerows(log)
+        if slog is not None and slog.n:
+            slog.write_csv(rc.sample_log_path)
     stats = loop.stats()
     stats.update({
         "state": state, "fault": fault_reason,
@@ -228,5 +252,6 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
         "lat_min_ms": rx.lat_min if rx.lat_n else float("nan"),
         "lat_max_ms": rx.lat_max if rx.lat_n else float("nan"),
         "speed_glitches": guard.glitches,
+        "samples": slog.n if slog is not None else 0,
     })
     return stats

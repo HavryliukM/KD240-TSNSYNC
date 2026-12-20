@@ -1,7 +1,9 @@
-"""Periodicka slucka s absolutnymi terminmi a statistikou jitteru."""
+"""Periodicka slucka s absolutnymi terminmi a statistikou jitteru, zaznam vzoriek."""
+import csv
 import gc
 import os
 import time
+from array import array
 
 
 # Na KD240 su vsetky prerusenia TSN (ep_mcdma_*) na jadre 0. Proces so SCHED_FIFO 50, ktory na nom
@@ -46,11 +48,40 @@ def freeze_gc() -> None:
     gc.disable()
 
 
+def sampling(rate_hz: float, sample_hz: float, phase_ms: float = 0.0):
+    """Pocet vzoriek na jeden cyklus riadenia a posun riadenia vo vzorkach.
+
+    sample_hz = 0 znamena vzorkovat len s riadenim (1 vzorka na cyklus, bez posunu).
+    """
+    if not sample_hz:
+        return 1, 0
+    div = round(float(sample_hz) / float(rate_hz))
+    if div < 1 or abs(div * float(rate_hz) - float(sample_hz)) > 1e-6 * float(sample_hz):
+        raise ValueError(f"sample_hz {sample_hz} musi byt celym nasobkom rate_hz {rate_hz}")
+    phase = round(float(phase_ms) * 1e-3 * float(sample_hz)) % div
+    return div, phase
+
+
 class PeriodicLoop:
-    def __init__(self, period_s: float, spin_s: float = 0.0):
-        self._period = int(period_s * 1e9)
+    """Periodicka slucka s absolutnymi terminmi.
+
+    k je poradove cislo terminu. So sync_clock su terminy na mriezke CLOCK_REALTIME: termin k je v case
+    k * perioda. Pri hodinach zosynchronizovanych cez PTP tak obe dosky vzorkuju v tych istych okamihoch
+    a vzorky s rovnakym k sa daju priamo porovnat. Terminy sa planuju v CLOCK_MONOTONIC, ktory jadro
+    doladuje rovnakou frekvenciou ako CLOCK_REALTIME; mriezku rozbije len skok realneho casu.
+    Pri vynechanych terminoch slucka preskoci na dalsi termin mriezky (k narastie o pocet vynechanych).
+    """
+
+    def __init__(self, period_s: float, spin_s: float = 0.0, sync_clock: bool = False):
+        self._period = int(round(period_s * 1e9))
         self._spin = int(spin_s * 1e9)
-        self._next = time.monotonic_ns()
+        now = time.monotonic_ns()
+        self._next = now
+        self.k = 0
+        if sync_clock:
+            off = time.time_ns() - time.monotonic_ns()      # CLOCK_REALTIME - CLOCK_MONOTONIC
+            self.k = (now + off) // self._period            # prvy wait() pocka na termin k + 1
+            self._next = self.k * self._period - off
         self.n = 0
         self.overruns = 0
         self._sum = 0
@@ -59,10 +90,13 @@ class PeriodicLoop:
     def wait(self) -> int:
         """Pocka na dalsi termin, vrati cas v ns (monotonic)."""
         self._next += self._period
+        self.k += 1
         now = time.monotonic_ns()
         if now > self._next + self._period:
+            missed = (now - self._next) // self._period
+            self._next += missed * self._period
+            self.k += missed
             self.overruns += 1
-            self._next = now
         remaining = self._next - now
         if remaining > self._spin:
             time.sleep((remaining - self._spin) / 1e9)
@@ -81,3 +115,45 @@ class PeriodicLoop:
         return {"cycles": self.n, "overruns": self.overruns,
                 "mean_jitter_us": (self._sum / self.n / 1e3) if self.n else 0.0,
                 "max_jitter_us": self.max_jitter_ns / 1e3}
+
+
+class SampleLog:
+    """Zaznam vzoriek po stlpcoch do vopred alokovanych blokov.
+
+    Bloky su polia (array), takze ich GC neprechadza a pri raste sa nekopiruje cely zaznam
+    (pri 2 kHz by realokacia velkeho pola zdrzala slucku). Novy blok ma CHUNK riadkov.
+    columns: [(nazov, typecode)], typecode 'q' (int64), 'd' (double), 'b' (int8).
+    """
+
+    CHUNK = 8192
+
+    def __init__(self, columns):
+        self.names = [n for n, _ in columns]
+        self._codes = [c for _, c in columns]
+        self._chunks = []
+        self._cur = None
+        self._i = self.CHUNK
+        self.n = 0
+
+    def add(self, *values):
+        if self._i == self.CHUNK:
+            self._cur = [array(c, [0]) * self.CHUNK for c in self._codes]
+            self._chunks.append(self._cur)
+            self._i = 0
+        i = self._i
+        for a, v in zip(self._cur, values):
+            a[i] = v
+        self._i = i + 1
+        self.n += 1
+
+    def rows(self):
+        last = len(self._chunks) - 1
+        for ci, ch in enumerate(self._chunks):
+            for i in range(self.CHUNK if ci < last else self._i):
+                yield tuple(a[i] for a in ch)
+
+    def write_csv(self, path):
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(self.names)
+            w.writerows(self.rows())
