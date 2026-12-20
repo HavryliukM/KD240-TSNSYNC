@@ -6,6 +6,13 @@ __pycache__/
 reference/**/.git/
 reference/
 LOCAL_NOTES.md
+DEMO_PRIKAZY.md
+# lokalne podklady (diplomovka, vysvetlenie, prezentacia, postup spustenia)
+SPUSTENIE.md
+VYSVETLENIE.md
+PREZENTACIA.md
+thesis/
+docs/vysvetlenie/
 IMPROVMENTS.md
 IMPROVEMENTS.md
 PLAN.md
