@@ -958,6 +958,39 @@ Doska 1 (záťaž):
 python3 tools/udp_load.py 111.222.0.20 --mbit 300 --seconds 60 --priority 1
 ```
 
+`--priority 0` dá záťaži PCP 4 ako riadiacim paketom (mapa `egress-qos-map {0:4}` na `ep.20`), `--priority 1` PCP 0
+(best effort). Vyhodnotenie latencie a strát pred záťažou, počas nej a po nej (log receivera s `log_path`, značky
+`load_start` / `load_end` v ns CLOCK_REALTIME):
+
+```bash
+python tools/latency_windows.py rx_ctrl.csv marks.txt --plot
+```
+
+Qbv na výstupnom porte `eth2` dosky 1 (cyklus 1 ms zarovnaný na sekundu PTP, 500 µs len ST, 500 µs len BE):
+`sudo qbv_sched -c eth2 config/qbv_eth2_board1.cfg`, kontrola `qbv_sched -g eth2`, vypnutie `sudo qbv_sched eth2 off`.
+
+> 20. 12. 2026, simulované motory na oboch doskách (100 ot/min, synchronizované vzorkovanie), riadiace pakety
+> 200 Hz s PCP 4, záťaž ~280 Mbit/s z dosky 1 na dosku 2 počas 30 s (Python generátor, 1 400 B):
+>
+> | beh | záťaž | stratené riadiace pakety počas záťaže | najdlhší výpadok | latencia: medián / p99 / max |
+> |---|---|---|---|---|
+> | L0 | žiadna | 2 z 6 003 (0 %) | 5 ms | 0,23 / 0,41 / 0,86 ms |
+> | L1, L1b, L1c | PCP 0 (best effort) | 37 až 47 % | 55 až 70 ms | 0,15 / 0,37 / 0,53 ms |
+> | L1cam | PCP 0, záznam CAM pre prúd na oboch prepínačoch | 40 % | 60 ms | podobne ako L1 |
+> | L1Qbv | PCP 0, Qbv na `eth2` dosky 1 | 6 % | 15 ms | 1,15 / 1,30 / 1,85 ms |
+> | L2 | PCP 4 (rovnaká trieda ako riadenie) | 2 z 6 056 (0 %) | 5 ms | 0,12 / 0,30 / 0,89 ms |
+>
+> - **Best-effort záťaž s nižšou prioritou spôsobí stratu 37 až 47 % riadiacich paketov**, záťaž v rovnakej
+>   triede nie. Výpadky 55 až 70 ms sú dlhšie než `timeout_ms = 50`: skutočný motor dosky 2 by sa pri nich uvoľnil.
+> - Rámce sa strácajú v TSN hardvéri: na doske 2 chýbajú už vo fronte ovládača `rxq1` (socket riadenia aj fronta
+>   jadra majú 0 zahodených), všetky rámce záťaže PCP 0 idú do `rxq0`. Nepomohlo presmerovanie riadiacich rámcov
+>   na doske 1 do druhého DMA kanála koncového bodu (`tc ... flower vlan_prio 4 action skbedit queue_mapping 1`,
+>   inak ovládač posiela všetko cez `txq0`) ani záznamy v CAM. Qbv na výstupe dosky 1 straty zmenšil, ale riadiace
+>   pakety pod záťažou čakali takmer celý cyklus (~1 ms), akoby boli v rovnakej fronte ako best effort.
+>   Príčinu treba dohľadať v dokumentácii Xilinx TSN IP (klasifikácia PCP → fronta v prepínači).
+> - Pod záťažou je medián latencie nižší (0,12 až 0,15 ms namiesto 0,23 ms): jadro 0 nespí, čo podporuje hypotézu,
+>   že druhá úroveň latencie (~0,23 ms) je prebúdzanie jadra.
+
 ---
 
 ## Riešenie problémov
