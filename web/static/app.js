@@ -222,6 +222,7 @@
     src: null,
     enabled: Object.fromEntries(Object.keys(CH).map((c) => [c, true])),
     smoothMs: 10,
+    sweep: true,             // zivy obraz: prekreslovanie na pevnej osi (osciloskop) alebo posuvanie
     eunit: "deg",
     timing: "lat",
     status: null,
@@ -306,12 +307,35 @@
   }
   new ResizeObserver(resize).observe($("panes"));
 
+  // Plynuly cas zobrazenia: data chodia v davkach po 50 ms, obraz ide rovnomerne asi 80 ms za najnovsou vzorkou
+  // a os sa neviaze na prichod davok (inak cisla na osi poskakuju).
+  const DISP_DELAY_S = 0.08;
+  const clock = { t: NaN, wall: 0 };
+  function displayTime(now) {
+    if (!live || !live.count) return NaN;
+    const target = live.lastT - DISP_DELAY_S;
+    if (!Number.isFinite(clock.t) || Math.abs(clock.t - target) > 0.5) {
+      clock.t = target; clock.wall = now;
+      return clock.t;
+    }
+    const el = Math.max(0, (now - clock.wall) / 1000);
+    let t = clock.t + el;
+    t += (target - t) * Math.min(1, el * 2);          // jemne dotiahnutie k datam (casova konstanta ~0,5 s)
+    t = Math.max(clock.t, Math.min(t, live.lastT));   // len dopredu a nikdy za najnovsiu vzorku
+    clock.t = t; clock.wall = now;
+    return t;
+  }
+
   function currentWindow(now) {
     if (S.mode === "live") {
-      if (!live || !live.count) return null;
-      const lead = Math.min((now - S.lastArrival) / 1000, 0.06);
-      const t1 = live.lastT + Math.max(0, lead);
-      return { t0: t1 - S.span, t1, ref: live.lastT };
+      const td = displayTime(now);
+      if (!Number.isFinite(td)) return null;
+      if (S.sweep) {
+        // ako osciloskop: os stoji (0 az sirka okna), stopa sa prekresluje zlava doprava cez starsiu
+        const ws = Math.floor(td / S.span) * S.span;
+        return { t0: ws, t1: ws + S.span, ref: ws, sweep: { cur: td, prev: ws - S.span }, d0: ws - S.span, d1: td };
+      }
+      return { t0: td - S.span, t1: td, ref: td };
     }
     if (!S.view) return null;
     return { t0: S.view.t0, t1: S.view.t1, ref: S.ref };
@@ -438,10 +462,19 @@
     if (!win || !fd || !fd.n) return;
     const { t0, t1 } = win;
     const xOf = (t) => M.L + ((t - t0) / (t1 - t0)) * pw;
+    const sw = win.sweep;
+    const xPrev = sw ? (t) => M.L + ((t - sw.prev) / (t1 - t0)) * pw : null;
+    const xCur = sw ? xOf(sw.cur) : 0;
+    const GAP = 8;                                    // medzera medzi novou a starsou stopou
+    const xAt = (t) => (sw && t < t0 ? xPrev(t) : xOf(t));
+    const tAt = (x) => {
+      const rel = ((x - M.L) / pw) * (t1 - t0);
+      return sw && x > xCur ? sw.prev + rel : t0 + rel;
+    };
     updateDisp(p, targetRange(p, fd), dt);
     const { lo, hi } = p.disp;
     const yOf = (v) => M.T + ((hi - v) / (hi - lo)) * ph;
-    p.plot = { pw, ph, xOf, yOf, lo, hi };
+    p.plot = { pw, ph, xOf, yOf, lo, hi, xAt, tAt };
 
     ctx.font = "11px system-ui, 'Segoe UI', sans-serif";
     ctx.lineWidth = 1;
@@ -485,7 +518,22 @@
     }
     const st = S.mode === "step" ? S.shownStep : null;
     if (st && p.id === "speed") drawStepMarks(ctx, st, xOf, yOf, pw);
-    for (const c of p.series()) if (S.enabled[c]) drawSeries(ctx, fd, c, xOf, yOf, pw);
+    if (sw) {
+      ctx.save();
+      ctx.beginPath(); ctx.rect(M.L, M.T, Math.max(0, xCur - M.L), ph); ctx.clip();
+      for (const c of p.series()) if (S.enabled[c]) drawSeries(ctx, fd, c, xOf, yOf, pw);
+      ctx.restore();
+      ctx.save();
+      ctx.beginPath(); ctx.rect(xCur + GAP, M.T, Math.max(0, M.L + pw - xCur - GAP), ph); ctx.clip();
+      for (const c of p.series()) if (S.enabled[c]) drawSeries(ctx, fd, c, xPrev, yOf, pw);
+      ctx.restore();
+      ctx.strokeStyle = colors.axis;
+      ctx.lineWidth = 1;
+      const xc = Math.round(xCur) + 0.5;
+      ctx.beginPath(); ctx.moveTo(xc, M.T); ctx.lineTo(xc, M.T + ph); ctx.stroke();
+    } else {
+      for (const c of p.series()) if (S.enabled[c]) drawSeries(ctx, fd, c, xOf, yOf, pw);
+    }
     if (st && p.id === "speed") drawStepDots(ctx, st, xOf, yOf);
     // kurzory A/B
     S.cursors.forEach((tc, i) => {
@@ -521,7 +569,7 @@
       ctx.strokeStyle = colors.text3;
       ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(x, M.T); ctx.lineTo(x, M.T + ph); ctx.stroke();
-      const t = t0 + ((S.hoverX - M.L) / pw) * (t1 - t0);
+      const t = tAt(S.hoverX);
       const i = nearestIndex(fd.src, t);
       const j = i - fd.i0;
       if (i >= 0 && j >= 0 && j < fd.n) {
@@ -530,7 +578,7 @@
           const v = fd.get(c)[j];
           if (!Number.isFinite(v) || v < lo || v > hi) continue;
           ctx.beginPath();
-          ctx.arc(xOf(fd.T[j]), yOf(v), 4, 0, Math.PI * 2);
+          ctx.arc(xAt(fd.T[j]), yOf(v), 4, 0, Math.PI * 2);
           ctx.fillStyle = CH[c].stroke;
           ctx.strokeStyle = colors.surface;
           ctx.lineWidth = 2;
@@ -600,13 +648,16 @@
     if (S.hoverX == null || !win || !fd || !first.plot) { tooltip.hidden = true; return; }
     const pw = first.plot.pw;
     if (S.hoverX < M.L || S.hoverX > M.L + pw) { tooltip.hidden = true; return; }
-    const t = win.t0 + ((S.hoverX - M.L) / pw) * (win.t1 - win.t0);
+    if (!first.plot.tAt) { tooltip.hidden = true; return; }
+    const t = first.plot.tAt(S.hoverX);
     const i = nearestIndex(fd.src, t);
     const j = i - fd.i0;
     if (i < 0 || j < 0 || j >= fd.n) { tooltip.hidden = true; return; }
     const rows = [];
-    const rel = fd.T[j] - win.ref;
-    rows.push(span("tt-time", relLabel(rel) + (S.mode === "step" ? " od zmeny" : S.mode === "live" ? " (0 = najnovšia vzorka)" : "")));
+    const sw = win.sweep;
+    const rel = fd.T[j] - (sw && fd.T[j] < win.t0 ? sw.prev : win.ref);
+    rows.push(span("tt-time", (sw ? fmtMs(rel * 1000) + " v okne" : relLabel(rel)) +
+      (S.mode === "step" ? " od zmeny" : S.mode === "live" && !sw ? " (0 = teraz)" : "")));
     const groups = [["wref", "w1", "w2"], ["e", "ems"], [S.timing], ["u1", "u2"]];
     groups.forEach((g, gi) => {
       if (gi) { const sep = document.createElement("div"); sep.className = "tt-sep"; rows.push(sep); }
@@ -892,7 +943,7 @@
       else t += " · klikni pre kurzor B";
       info.textContent = t;
     } else if ($("trigChk").checked) info.textContent = "Čakám na zmenu žiadanej rýchlosti…";
-    else if (S.mode === "live") info.textContent = `Živý obraz · ${live ? fmt(live.hz / 1000, 0) : "2"} kHz · plné rozlíšenie`;
+    else if (S.mode === "live") info.textContent = `Živý obraz · ${S.sweep ? "prekresľovanie" : "posúvanie"} · ${live ? fmt(live.hz / 1000, 0) : "2"} kHz`;
     else if (S.mode === "step") info.textContent = `Zmena ${fmt(S.shownStep.v0, 0)} → ${fmt(S.shownStep.v1, 0)} ot/min · klik: kurzor, koliesko: zoom`;
     else info.textContent = "Zastavené · klik: kurzor, koliesko: zoom, ťahanie: posun";
     info.title = S.mode === "live" ? "" : "Klik: kurzor A, druhý klik: kurzor B. Koliesko myši: zoom, ťahanie: posun, dvojklik: celé okno.";
@@ -912,10 +963,11 @@
     const win = currentWindow(performance.now());
     if (!win) return;
     const i0 = lowerBound(live, live.lastT - KEEP_S), i1 = live.count;
+    const td = win.sweep ? win.sweep.cur : win.t1;   // zastavene okno konci aktualnym casom
     S.src = live.slice(i0, i1);
     S.mode = "hold";
-    S.ref = win.ref;
-    S.view = { t0: win.t0, t1: win.t1 };
+    S.ref = td;
+    S.view = { t0: td - S.span, t1: td };
     S.full = { t0: S.src.T[0], t1: S.src.lastT };
     S.cursors = [];
     resetPanes();
@@ -1287,6 +1339,14 @@
       renderStats();
     });
   }
+  for (const b of document.querySelectorAll("[data-sweep]")) {
+    b.addEventListener("click", () => {
+      S.sweep = b.dataset.sweep === "1";
+      for (const o of document.querySelectorAll("[data-sweep]")) o.setAttribute("aria-pressed", String(o === b));
+      resetPanes();
+      renderInfo();
+    });
+  }
   $("smoothSel").addEventListener("change", (ev) => {
     S.smoothMs = +ev.target.value;
     $("noteSpeed").textContent = S.smoothMs ? `vyhladené ${S.smoothMs} ms` : "surové vzorky 2 kHz";
@@ -1425,7 +1485,7 @@
       lastFrame = now;
       const win = currentWindow(now);
       const src = S.mode === "live" ? live : S.src;
-      const fd = win && src && src.count ? frameData(src, win.t0, win.t1) : null;
+      const fd = win && src && src.count ? frameData(src, win.d0 ?? win.t0, win.d1 ?? win.t1) : null;
       panes.forEach((p, i) => drawPane(p, win, fd, i === panes.length - 1, dt));
       updateTooltip(win, fd);
       S.dirty = false;

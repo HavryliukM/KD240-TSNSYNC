@@ -426,7 +426,8 @@ Karta **Doladenie regulátorov** mení zosilnenia za behu, bez reštartu ([`kd24
 | Časovanie | latencia siete (odoslanie na doske 1 → príjem na doske 2) [ms] alebo posun okamihov vzorky doska 2 − doska 1 [µs] |
 | Napätie Vq | výstup regulátorov oboch dosiek [V] |
 
-- **Časová základňa** 100 ms až 10 s. Do 2,5 s je os v ms. V živom obraze je 0 najnovšia vzorka (asi 0,15 s za skutočnosťou: server čaká na dávky z oboch dosiek).
+- **Časová základňa** 100 ms až 10 s. Do 2,5 s je os v ms. Živý obraz ide asi 0,2 s za skutočnosťou (server čaká na dávky z oboch dosiek) rovnomerným tempom, nezávisle od príchodu dávok.
+- **Prekresľovať** (predvolené): ako osciloskop, os stojí (0 až šírka okna) a nová stopa sa kreslí zľava doprava cez staršiu, zvislá čiara je miesto zápisu. Pri krátkych oknách (100 až 500 ms) je obraz čitateľný, nič sa neposúva. **Posúvať:** graf plynulo ide doľava, 0 vpravo = teraz, čísla na osi stoja.
 - **Vyhladenie** (predvolene 10 ms) je centrovaný kĺzavý priemer, takže nepridáva oneskorenie. Rýchlosť z knižnice AMD má pri 2 kHz šum ±15 ot/min, bez vyhladenia je z nej pás. Žiadaná a latencia sa nevyhladzujú.
 - **Odozva na zmenu rýchlosti:** prehliadač sám nájde každú zmenu žiadanej rýchlosti a po ustálení (0,6 s bez zmeny) vyhodnotí pre oba motory:
   - oneskorenie za žiadanou: o koľko ms neskôr motor prešiel 50 % zmeny,
