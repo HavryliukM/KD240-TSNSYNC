@@ -405,6 +405,12 @@ Pohon sa zapína v dashboarde tlačidlom **Zapnúť pohon**: vtedy sa spustí se
 | 1 | `kd240-dashboard` | `scripts/run_dashboard.sh`, najprv počká na Tailscale IP (najviac 90 s) |
 | 2 | `kd240-receiver` | `scripts/run_dashboard_receiver.sh` |
 
+**Skok hodín po zapnutí (oprava 21. 12. 2026):** doska 2 nemá internet, takže po zapnutí má zlý systémový čas a `phc2sys` ho po synchronizácii PTP skokom posunie (namerané −77 s). Receiver spustený pred tým skokom mal mriežku vzoriek PTP vypočítanú zo starého času a vzorky dosky 2 sa nespárovali so vzorkami dosky 1. Dashboard vtedy nevidel motor 2 a po zadaní 100 ot/min nastala hneď porucha „skok chyby +50° v jednom cykle“ a „chyba polohy +61°“. Opravy:
+- `tsn_up.sh` po spustení `phc2sys` čaká (najviac 120 s, `SYNC_WAIT`), kým servo hlási stav `s2` (zamknuté), inak skončí chybou a systemd to skúsi znova.
+- `PeriodicLoop` (`kd240sync/timing.py`) každých 64 cyklov porovná `CLOCK_REALTIME` s monotónnymi hodinami. Pri rozdiele nad pol periódy mriežku znova zarovná a zvýši počítadlo `realigns` (v stave sendera aj receivera).
+
+Po oprave na motoroch: 0 → 100 ot/min s chybou najviac 2°, potom celá postupnosť 100 / 200 / −100 / 0 / 300 / 0 / 400 / −400 / 500 / 100 / 0 bez poruchy a bez straty paketu.
+
 Overené dvoma reštartmi oboch dosiek naraz: asi 2 minúty po zapnutí bežia PTP (slave rms 25 až 34 ns), receiver aj dashboard a dashboard vidí dosku 2. Na doske 1 sa čaká najviac 60 s na jednorazovú synchronizáciu NTP. Žiadna služba motor neroztočí. `scripts/install_autostart.sh off` služby odinštaluje.
 
 Na PC skript [`scripts/open_dashboard.ps1`](scripts/open_dashboard.ps1) počká, kým dashboard odpovedá, a otvorí ho v prehliadači. Adresu s tokenom drží v `%USERPROFILE%\.kd240sync_dashboard_url.txt` a token nevypisuje. Prepínač `-Shortcut` vytvorí ikonu na ploche, `-Restart` reštartuje služby na oboch doskách.
@@ -413,7 +419,10 @@ Na PC skript [`scripts/open_dashboard.ps1`](scripts/open_dashboard.ps1) počká,
 
 - **Žiadaná rýchlosť:** číslo alebo posuvník, odošle sa Enterom alebo tlačidlom Použiť. Rýchle hodnoty (−400 až 500, 0) sa použijú hneď. Zmena ide cez rozbeh senderu, limit je `sender.max_rpm`.
 - **Rozbeh pri zmene:** Pomalý 100, Mäkký 250 (predvolený), Stredný 500, Rýchly 1000 ot/min/s. Rozbeh je S-krivka (`RampLimiter` s obmedzením jerku, jerk = 4 × zrýchlenie, plné zrýchlenie po 0,25 s): rýchlosť sa mení plynulo a zrýchlenie v pakete (`alpha_rpm_s`, dopredná väzba `kaff` dosky 2) nemá skoky. 0 → 400 ot/min pri 250 ot/min/s trvá 1,85 s, 400 → −400 asi 3,4 s. Príkaz senderu `ramp <rpm/s> [<jerk>]`, endpoint `POST /api/ramp {"rpm_s": …}`; platí hneď aj pri ďalšom zapnutí.
-- **Na nule:** keď žiadaná dobehne na 0 a motor 1 je pod `idle_rpm` (5 ot/min), sender dá 0 V a vynuluje PI. Motor dosky 2 pri stojacom motore 1 a chybe do `hold_deg` (1°) tiež 0 V a vynuluje integrátor; drží ho cogging a trenie. Predtým PI dosky 1 držal −0,2 V a motor 1 sa chvel ±3 ot/min a motor 2 kmital ±1° (±0,13 V, ~22 Hz). Karty ukazujú „stojí, 0 V“ a režim dosky 2 „drží na nule“.
+- **Na nule:** keď žiadaná dobehne na 0 a motor 1 je pod `idle_rpm` (5 ot/min), sender dá 0 V a vynuluje PI. Predtým PI dosky 1 držal −0,2 V a motor 1 sa chvel ±3 ot/min. Karta dosky 1 ukazuje „stojí, 0 V“.
+- **Držanie polohy na doske 2:** keď stoja oba motory a chyba je do `hold_deg` (1°) nepretržite `hold_s` (0,15 s), regulátor zmrazí napätie aj integrátor a motor 2 ostane, kde stojí (režim „drží polohu“). Keď chyba prekročí 1,5° alebo sa motor 1 pohne, regulátor pokračuje zo zmrazeného stavu, bez skoku. Bez držania PD(I) pri rozlíšení 1° kmital okolo nuly ±1° (±0,13 V, ~22 Hz).
+  - **Oprava 21. 12. 2026:** pôvodné držanie dávalo 0 V a nulovalo integrátor. Pri skutočnej chybe ~1,5° poloha preblikávala medzi 1° a 2°, držanie sa zaplo pri každom 1°, motor 2 v jamke coggingu poskočil (−27 ot/min) a integrátor začínal od nuly. Motor 2 ostával stáť 2 až 4° od cieľa a chyba rástla.
+  - **Na motoroch** (zastavenie po 300, 500, −300 a 100 ot/min, |e| 6 a 9 s po zadaní 0): pred opravou 2,0 / 0,0 / 2,0 / 4,0°, po oprave 0,99 / 0,01 / 1,01 / 1,01°, teda v rozlíšení snímača. Motor 2 pri tom drží asi 0,13 V a už neposkakuje.
 - **Zapnutie sledovania za behu:** prvých 0,3 s po prechode do RUN posúva receiver zarovnanie tak, aby chyba nepresiahla `catchup_deg` (15°), kým motor 2 nedobehne motor 1 (režim „dobieha motor 1“). Predtým zapnutie pri 400 ot/min skončilo poruchou „chyba polohy +62°“.
 - **STOP** (aj kláves **Esc**): okamžite vypne sender a pošle doske 2 príkaz `disable`, takže oba motory sa uvoľnia. Sledovanie sa potom znova zapína tlačidlom na karte dosky 2.
 - **Doska 2:** uvoľniť motor 2 alebo zapnúť sledovanie (`disable` / `enable`) a reset poruchy. Žiadny príkaz motor 2 sám neroztočí, riadi sa len podľa paketov zo sendera.
@@ -442,11 +451,13 @@ Karta **Posledné zmeny** drží posledných 10 vyhodnotených zmien žiadanej r
 
 | Graf | Obsah |
 |---|---|
-| Otáčky | žiadaná (po rampe), motor 1, motor 2 [ot/min] |
+| Otáčky | žiadaná (po rampe), motor 1, motor 2 [ot/min]; prepínač **Rozdiel** ukáže motor 2 − motor 1, teda či motor 2 rýchlosť dobieha alebo predbieha |
 | Odchýlka polohy | θ₂ − θ₁ po zarovnaní [°], alebo prepočítaná na čas [ms] = odchýlka / rýchlosť motora 1 (nad 20 ot/min). Záporná = motor 2 zaostáva. Sivé pásmo ±0,5° je rozlíšenie snímača (knižnica AMD dáva celé stupne). |
 | Časovanie | latencia siete (odoslanie na doske 1 → príjem na doske 2) [ms] alebo posun okamihov vzorky doska 2 − doska 1 [µs] |
-| Napätie Vq | výstup regulátorov oboch dosiek [V] |
+| Napätie Vq | výstup regulátorov oboch dosiek [V]; čiarkované čiary ±limit (doska 2 1,5 V) ukazujú rezervu regulátora |
 
+- **Čiary limitov:** v grafe napätia ±`voltage_limit_v`, v grafe odchýlky ±`max_error_deg` (60°, pri ňom doska 2 vypne motor), ak je v zobrazenom rozsahu. Napätie blízko limitu znamená, že motor 2 nemá rezervu na dobiehanie.
+- **Histogram odchýlky** (karta Synchronizácia): rozdelenie odchýlky polohy za zobrazené okno po 0,5° od −4° do +4° (s krajnými stĺpcami pre väčšie hodnoty) a podiel vzoriek do ±1°. Je to rovnaký pohľad ako v práci pri porovnaní behov.
 - **Časová základňa** 100 ms až 10 s. Do 2,5 s je os v ms. Živý obraz ide asi 0,2 s za skutočnosťou (server čaká na dávky z oboch dosiek) rovnomerným tempom, nezávisle od príchodu dávok.
 - **Prekresľovať** (predvolené): ako osciloskop, os stojí (0 až šírka okna) a nová stopa sa kreslí zľava doprava cez staršiu, zvislá čiara je miesto zápisu. Pri krátkych oknách (100 až 500 ms) je obraz čitateľný, nič sa neposúva. **Posúvať:** graf plynulo ide doľava, 0 vpravo = teraz, čísla na osi stoja.
 - **Vyhladenie** (predvolene 10 ms) je centrovaný kĺzavý priemer, takže nepridáva oneskorenie. Rýchlosť z knižnice AMD má pri 2 kHz šum ±15 ot/min, bez vyhladenia je z nej pás. Žiadaná a latencia sa nevyhladzujú.
@@ -485,6 +496,7 @@ Synchronizačná chyba vzorky `k` je `e = θ₂ − d_off − g·θ₁`, kde `g 
 - **Bez TLS:** prevádzka nie je šifrovaná. Dashboard počúva len na Tailscale adrese dosky (šifrovaný tunel), alebo s `HOST=127.0.0.1` cez SSH tunel. Na verejnú sieť nepatrí.
 - **Root:** server na doske beží ako root (knižnica motora, SCHED_FIFO pre sender). Sám beží na jadre 0, sender cez `taskset` na jadrách 1 až 3.
 - **Watchdog:** sender spustený dashboardom má watchdog 1,5 s. Ak dashboard spadne alebo prestane posielať `ping`, sender zastaví motor. Pri vypnutí dashboardu (Ctrl+C, SIGTERM) sa pohon vypne.
+- **Watchdog obsluhy (od 21. 12. 2026):** stránka sa servera pýta každé 2 s (`GET /api/ping`). Keď 15 s (`--operator-timeout`, 0 = vypnuté) nepríde žiadna overená požiadavka, server vypne pohon dosky 1 aj sledovanie dosky 2 a zapíše udalosť „Žiadne spojenie s ovládaním“. Dôvod: počas testu PC stratilo sieť (WinError 10051) a pohon by inak ostal bežať bez obsluhy. Predpoklad: zavretá karta alebo spadnuté PC je výpadok obsluhy; ak treba nechať motory bežať bez otvorenej stránky, treba timeout vypnúť.
 - **SSH počas merania:** prihlásenie cez SSH počas merania oneskorí vzorky asi na 1 s (pozri [Synchronizované vzorkovanie](#synchronizované-vzorkovanie-oboch-pohonov)). Dashboard sám vzorkovanie nenarúša, beží mimo jadier RT slučky.
 - **Demo na Windows:** Windows nie je RT systém. Slučky vynechávajú cykly a posun vzoriek v deme je stovky µs až ms, preto má demo vyšší limit `overrun_factor`. Zmysluplné časovanie je len na doskách.
 
