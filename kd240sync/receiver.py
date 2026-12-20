@@ -117,6 +117,20 @@ def make_cogging(rc):
     return cogging.load(v.cogging_table, v.cogging_gain, 0.5 * float(v.voltage_limit_v))
 
 
+def reference_age_s(t_ns: int, pkt, age_rx_s: float, max_age_s: float, use_sample: bool) -> float:
+    """Vek polohy motora 1 v okamihu vzorky receivera t_ns (CLOCK_REALTIME).
+
+    S use_sample (synchronizovane hodiny) je to t_ns - pkt.t_sample_ns, teda aj cas sendera od citania polohy
+    po odoslanie a cesta sietou. Ak paket cas vzorky nema alebo vek nedava zmysel (hodiny nie su
+    synchronizovane), vrati age_rx_s: vek od prijatia paketu (monotonic).
+    """
+    if use_sample and pkt.t_sample_ns:
+        a = (t_ns - pkt.t_sample_ns) / 1e9
+        if 0.0 <= a <= max_age_s:
+            return a
+    return age_rx_s
+
+
 def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
     rc = cfg.receiver
     period = 1.0 / float(rc.rate_hz)
@@ -150,7 +164,10 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
     t0 = time.monotonic()
     last_print = t0
 
-    def control(now, ms, local):
+    use_sample = bool(rc.sync_clock) and bool(rc.sample_age)
+    max_age_s = timeout_ns / 1e9
+
+    def control(now, t_ns, ms, local):
         """Jeden cyklus riadenia (rate_hz) s poslednym prijatym paketom."""
         nonlocal state, off_remote, off_local, out, ref, err_sq, err_n, err_max, fault_reason, last_print
         snap, lat_ms = rx.snapshot()
@@ -173,7 +190,7 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
                 if not quiet:
                     print("[receiver] pakety nepridu / STOP -> motor uvolneny", flush=True)
             return
-        age_s = age_ns / 1e9
+        age_s = reference_age_s(t_ns, pkt, age_ns / 1e9, max_age_s, use_sample)
         remote = pkt.theta_deg + pkt.omega_rpm * 6.0 * age_s   # extrapolacia o vek paketu
         if state == WAIT:
             off_remote, off_local = remote, local                # zarovnanie bez skoku
@@ -226,7 +243,7 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
             ms = motor.read()
             local = unw.update(ms.theta_deg)
             if (loop.k - phase) % div == 0:
-                control(now, ms, local)
+                control(now, t_ns, ms, local)
             if slog is not None:
                 slog.add(loop.k, t_ns, local, ms.speed_rpm, out, ref, off_remote, off_local, STATE_CODE[state])
     finally:

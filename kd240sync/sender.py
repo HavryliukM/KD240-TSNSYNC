@@ -101,7 +101,7 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
                 out = pi.update(ramp.update(period), rpm, period, cog(ms.theta_deg) if cog else 0.0)
                 motor.set_voltage_v(out)
             pkt = protocol.Packet(seq, time.time_ns(), theta, rpm,     # cas odoslania (lat_ms receivera)
-                                  protocol.FLAG_VALID)
+                                  protocol.FLAG_VALID, t_ns)             # a cas vzorky polohy theta
             sock.sendto(protocol.pack(pkt), peer)
             seq += 1
             if sc.log_path:

@@ -102,6 +102,27 @@ class SyncEvalTests(unittest.TestCase):
         self.assertAlmostEqual(r["sync_err_deg"]["max"], 0.0, places=6)
 
 
+class ReferenceAgeTests(unittest.TestCase):
+    def test_age_from_sample_time(self):
+        from kd240sync import protocol
+        from kd240sync.receiver import reference_age_s
+        pkt = protocol.Packet(1, 10_400_000, 0.0, 100.0, protocol.FLAG_VALID, t_sample_ns=10_000_000)
+        # vzorka receivera 1 ms po vzorke sendera, paket prisiel pred 0.4 ms
+        self.assertAlmostEqual(reference_age_s(11_000_000, pkt, 0.0004, 0.05, True), 0.001)
+        # bez synchronizovanych hodin vek od prijatia
+        self.assertAlmostEqual(reference_age_s(11_000_000, pkt, 0.0004, 0.05, False), 0.0004)
+
+    def test_fallback_when_sample_time_unusable(self):
+        from kd240sync import protocol
+        from kd240sync.receiver import reference_age_s
+        old = protocol.Packet(1, 5, 0.0, 0.0)                       # bez casu vzorky (napr. web demo)
+        self.assertAlmostEqual(reference_age_s(11_000_000, old, 0.0004, 0.05, True), 0.0004)
+        future = protocol.Packet(1, 5, 0.0, 0.0, protocol.FLAG_VALID, t_sample_ns=12_000_000)
+        self.assertAlmostEqual(reference_age_s(11_000_000, future, 0.0004, 0.05, True), 0.0004)
+        stale = protocol.Packet(1, 5, 0.0, 0.0, protocol.FLAG_VALID, t_sample_ns=1_000_000)
+        self.assertAlmostEqual(reference_age_s(11_000_000_000, stale, 0.0004, 0.05, True), 0.0004)
+
+
 class SimulatedSyncTests(unittest.TestCase):
     def test_demo_writes_paired_samples(self):
         with tempfile.TemporaryDirectory() as d:

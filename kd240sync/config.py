@@ -100,6 +100,10 @@ DEFAULTS = {
         # Pri sync_clock riadi receiver o tolko neskor nez sender posiela (na mriezke vzoriek), aby pouzil
         # cerstvy paket: jednosmerne oneskorenie je ~0.1 az 0.4 ms (20. 12. 2026). Bez sample_hz sa nepouzije.
         "control_phase_ms": 1.0,
+        # Pri sync_clock pocita vek polohy motora 1 od casu jej vzorky (paket t_sample_ns), nie od prijatia
+        # paketu: predpoved referencie potom zahrna aj cas sendera od citania po odoslanie a cestu sietou.
+        # 20. 12. 2026 vek od prijatia chybal ~0,6 ms a motor 2 o tolko zaostaval (0,45 deg pri 100 ot/min).
+        "sample_age": True,
         # Zosilnenia musia prejst overenim stability v kd240sync/safety.py (inak sa znizia).
         # Kp = moment [A] na stupen chyby; Kd = tlmenie na rychlostnu chybu
         # Na realnej doske zacni s kp 0.011 a kd 0.00045

@@ -7,14 +7,15 @@ from kd240sync.controller import TorquePD
 
 class ProtocolTests(unittest.TestCase):
     def test_size(self):
-        self.assertEqual(protocol.SIZE, 28)
+        self.assertEqual(protocol.SIZE, 36)
 
     def test_roundtrip(self):
         p = protocol.Packet(seq=7, t_tx_ns=123456789, theta_deg=1234.5, omega_rpm=-300.25,
-                            flags=protocol.FLAG_VALID)
+                            flags=protocol.FLAG_VALID, t_sample_ns=123000000)
         q = protocol.unpack(protocol.pack(p))
         self.assertEqual(q.seq, 7)
         self.assertEqual(q.t_tx_ns, 123456789)
+        self.assertEqual(q.t_sample_ns, 123000000)
         self.assertAlmostEqual(q.theta_deg, 1234.5)
         self.assertAlmostEqual(q.omega_rpm, -300.25, places=2)
         self.assertFalse(q.stop)
