@@ -17,7 +17,8 @@ ka_rad_s2_per_a = 1177       # 29. 10. 2026 (1164 az 1192), tools/measure_ka.py.
 [sender]
 mode = "voltage_pi"          # vlastny regulator rychlosti cez napatie ([speed_pi]); rezim Speed kniznice ma
                              # trvalu odchylku 50 az 80 % (4. 11. 2026)
-rate_hz = 200
+# 500 Hz od 20. 12. 2026 (experiment D, oba motory): synchronizmus RMS 0.55 deg, 200 Hz 0.79, 100 Hz 0.99
+rate_hz = 500
 initial_rpm = 0
 max_rpm = 500                # napatie je obmedzene na 1,5 V (asi 620 ot/min); receiver ma limit 1,0 V (~400)
 ramp_rpm_s = 500

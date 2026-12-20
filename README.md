@@ -628,6 +628,18 @@ a rozdiel rýchlostí. Graf uloží do `<rx>_sync.png`.
 >   V sync3 je priemerná chyba počas rampy 100 → 200 ot/min −0,5 až +1,4° (predtým až −3,1°). Zostávajú prechody
 >   ovplyvnené trením: prechod cez nulovú rýchlosť pri reverze (asi −2,9° na 150 ms) a zastavenie (+3° na chvíľu,
 >   potom +1°, čo je na hranici rozlíšenia).
+> - **Experiment D, frekvencia riadenia** (oba motory, rovnaký profil, vzorkovanie 2 kHz, `kaff` zapnuté):
+>
+>   | riadenie a pakety | celý beh: RMS / max | ustálené 100 / 200 / −100 ot/min: RMS | zmeny rýchlosti: RMS |
+>   |---|---|---|---|
+>   | 100 Hz (Kd znížené kontrolou stability na 0,00078) | 0,99° / 4° | 0,87 / 1,27 / 0,82° | 1,22° |
+>   | 200 Hz | 0,79° / 3° | 0,69 / 0,99 / 0,65° | 1,19° |
+>   | **500 Hz** | **0,55° / 3°** | **0,48 / 0,57 / 0,48°** | 1,04° |
+>
+>   Pri 500 Hz je ustálená chyba takmer na hranici kvantovania (0,41°). Vzorky dosky 1 meškajú za mriežkou viac
+>   (priemer 76 µs namiesto 38 µs, riadenie každú 4. vzorku), rozdiel času vzoriek dosiek je stále p95 47 µs.
+>   0 stratených paketov pri všetkých troch. **Od 20. 12. 2026 majú `board1.toml` a `board2.toml` `rate_hz = 500`.**
+
 > - Knižnica AMD dáva polohu v celých stupňoch. Rozdiel dvoch takto zaokrúhlených polôh má aj pri dokonalom
 >   synchronizme RMS asi 0,41° (√(2/12)), takže vlastná chyba sledovania pri 100 ot/min je asi √(0,66² − 0,41²) ≈ 0,5°.
 > - Rozdiel rýchlostí z polohy (okno 50 ms) má priemer 0,00 a RMS 3,2 ot/min, čo je krok 1° za 50 ms (3,3 ot/min).

@@ -14,7 +14,8 @@ config_path = "config/anaheim_torque.config"  # moment startuje z 0 A a rampa ne
 ka_rad_s2_per_a = 1177       # priemer 5 merani 29. 10. 2026 na tomto motore, vtedy na doske 1 (1164 az 1192), tools/measure_ka.py
 
 [receiver]
-rate_hz = 200
+# 500 Hz od 20. 12. 2026 (experiment D, oba motory): synchronizmus RMS 0.55 deg, 200 Hz 0.79, 100 Hz 0.99
+rate_hz = 500
 timeout_ms = 50
 direction = 1                # ak sa motor 2 tociv opacnom smere, daj -1 (najprv s malym momentom!)
 ratio = 1.0
