@@ -10,17 +10,27 @@
 #  4. ak je kabel v porte eth2 (J25B), prida do VLAN 20 aj swp2: net_setup.sh pridava len
 #     swp1 = eth1, takze cez eth2 by presli len netagovane ramce a ep.20 by nefungovalo,
 #  5. spusti ptp4l na porte s kablom (start_ptp.sh od AMD ma port napevno eth1),
-#  6. spusti phc2sys -a -rr: na doske 1 (grandmaster, cas z NTP) nastavuje PTP hodiny podla systemoveho
-#     casu, na doske 2 nastavuje systemovy cas podla PTP hodin. Az potom ma zmysel jednosmerne
-#     oneskorenie paketov (lat_ms v logu receivera), ktore porovnava CLOCK_REALTIME oboch dosiek.
+#  6. spusti phc2sys: na doske 1 (grandmaster) nastavuje PTP hodiny podla systemoveho casu, na doske 2
+#     systemovy cas podla PTP hodin. Az potom ma zmysel jednosmerne oneskorenie paketov (lat_ms v logu
+#     receivera), ktore porovnava CLOCK_REALTIME oboch dosiek.
+#  7. vypne NTP na oboch doskach. Na doske 1 ide NTP cez pomalu siet za dalsim NAT, systemd-timesyncd
+#     mal odchylku desiatky ms a systemovy cas doladoval az o stovky ppm; PTP hodiny to cez phc2sys
+#     prenasali na dosku 2 (20. 12. 2026). Casovou zakladnou je systemovy cas dosky 1 v case spustenia.
+#     Ked TSN nemeras: sudo timedatectl set-ntp true
+# ptp4l a phc2sys bezia s SCHED_FIFO 60, nad sender/receiver s --rt (SCHED_FIFO 50).
 # Poradie: vzdy najprv doska 1, potom doska 2 (slave pri starte skoci na cas mastra).
 # Logy: ~/.local/log/ptplog (slave vypisuje "rms" v ns), ~/.local/log/phc2syslog (offset systemoveho casu).
 set -e
 
+# Ovladac TSN obcas doda casovu znacku odoslaneho ramca neskoro: s AMD hodnotou 10 ms port spadol do
+# FAULTY na 16 s. Limit 100 ms a zotavenie z chyby po 1 s (fault_reset_interval 0 = 2^0 s).
+PTPCOMMON="-m --tx_timestamp_timeout=100 --fault_reset_interval=0"
 case "$1" in
-  1) NS=-b1; CONF=/usr/bin/ptp4l_master.conf; PTPOPT="-m"; PEER=111.222.0.20 ;;
+  1) NS=-b1; CONF=/usr/bin/ptp4l_master.conf; PTPOPT="$PTPCOMMON"; PEER=111.222.0.20
+     PHCOPT="-a -rr" ;;            # systemovy cas je zdroj pre PTP hodiny grandmastra
   # slave skoci namiesto pomaleho dobiehania, ak sa cas mastra zmeni o viac nez 1 ms (napr. restart dosky 1)
-  2) NS=-b2; CONF=/usr/bin/ptp4l_slave.conf; PTPOPT="-s -m --step_threshold=0.001"; PEER=111.222.0.10 ;;
+  2) NS=-b2; CONF=/usr/bin/ptp4l_slave.conf; PTPOPT="-s $PTPCOMMON --step_threshold=0.001"; PEER=111.222.0.10
+     PHCOPT="-a -r" ;;             # len prijima cas; pri vypadku PTP nezacne riadit PTP hodiny systemovym casom
   *) echo "Pouzitie: $0 1|2   (1 = sender a PTP master, 2 = receiver a PTP slave)"; exit 1 ;;
 esac
 sudo -v
@@ -66,16 +76,16 @@ sudo -u "$OWNER" mkdir -p "$LOGDIR"
 sudo pkill -x phc2sys 2>/dev/null || true
 sudo pkill -x ptp4l 2>/dev/null || true
 sleep 0.5
-if [ "$1" = 2 ]; then
-  # systemovy cas dosky 2 riadi phc2sys z PTP, NTP (systemd-timesyncd) by s nim bojoval
-  sudo timedatectl set-ntp false
+if [ "$1" = 1 ] && [ "$(timedatectl show -p NTPSynchronized --value)" != yes ]; then
+  echo "POZOR: systemovy cas dosky 1 nie je synchronizovany z NTP, casova zakladna nebude presne UTC"
 fi
-sudo bash -c "nohup ptp4l -P -2 -H -i $PORT -f $CONF $PTPOPT > $LOGDIR/ptplog 2>&1 &"
+sudo timedatectl set-ntp false
+sudo bash -c "nohup chrt -f 60 ptp4l -P -2 -H -i $PORT -f $CONF $PTPOPT > $LOGDIR/ptplog 2>&1 &"
 sleep 2
 pgrep -x ptp4l >/dev/null || { echo "CHYBA: ptp4l nebezi, pozri $LOGDIR/ptplog"; exit 1; }
 # -f: ten isty config ako ptp4l (transportSpecific 1, gPTP), inak ptp4l ignoruje spravy phc2sys
 # a phc2sys donekonecna vypisuje "Waiting for ptp4l..."
-sudo bash -c "nohup phc2sys -a -rr -S 0.001 -m -f $CONF > $LOGDIR/phc2syslog 2>&1 &"
+sudo bash -c "nohup chrt -f 60 phc2sys $PHCOPT -S 0.001 -m -f $CONF > $LOGDIR/phc2syslog 2>&1 &"
 sleep 1
 pgrep -x phc2sys >/dev/null || { echo "CHYBA: phc2sys nebezi, pozri $LOGDIR/phc2syslog"; exit 1; }
 echo "ptp4l a phc2sys bezia, logy $LOGDIR/ptplog a $LOGDIR/phc2syslog"

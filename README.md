@@ -416,20 +416,22 @@ Demo spustí rýchlostnú sekvenciu 300 rpm → −200 rpm → 0 rpm a vypisuje 
 
 ### Po každom štarte: `scripts/tsn_up.sh`
 
-Skript urobí kroky 1 až 3 nižšie naraz: načíta firmvér, vypne DHCP NetworkManagera na TSN portoch, spustí `net_setup.sh`, doplní VLAN 20 na port s káblom a spustí `ptp4l` a `phc2sys -a -rr`. Najprv doska 1, potom doska 2:
+Skript urobí kroky 1 až 3 nižšie naraz: načíta firmvér, vypne DHCP NetworkManagera na TSN portoch, spustí `net_setup.sh`, doplní VLAN 20 na port s káblom, vypne NTP a spustí `ptp4l` a `phc2sys` s prioritou SCHED_FIFO 60. Najprv doska 1, potom doska 2:
 
 ```bash
-scripts/tsn_up.sh 1      # doska 1 (sender, PTP grandmaster, systémový čas z NTP)
-scripts/tsn_up.sh 2      # doska 2 (receiver, PTP slave, systémový čas z PTP, NTP vypnuté)
+scripts/tsn_up.sh 1      # doska 1 (sender, PTP grandmaster, časová základňa)
+scripts/tsn_up.sh 2      # doska 2 (receiver, PTP slave, systémový čas z PTP)
 ```
 
-`phc2sys` na doske 1 nastavuje PTP hodiny podľa systémového času, na doske 2 systémový čas podľa PTP hodín. Obe dosky tak majú rovnaký `CLOCK_REALTIME`, z ktorého receiver počíta jednosmerné oneskorenie (`lat_ms`).
+`phc2sys` na doske 1 nastavuje PTP hodiny podľa systémového času, na doske 2 systémový čas podľa PTP hodín. Obe dosky tak majú rovnaký `CLOCK_REALTIME`, z ktorého receiver počíta jednosmerné oneskorenie (`lat_ms`). Časovou základňou je systémový čas dosky 1 v čase spustenia (po štarte ho nastaví NTP). NTP ostáva vypnuté aj na doske 1; keď TSN nemeriaš, zapneš ho `sudo timedatectl set-ntp true`.
 
 Prečo nestačí samotný postup od AMD (overené 20. 12. 2026):
 
 - Port J25B je v Linuxe `eth2` (port prepínača `swp2`). `net_setup.sh` pridá do VLAN 20 len `swp0` (ep) a `swp1` (`eth1`), preto cez J25B prejdú len netagované rámce a ping na `ep.20` nefunguje. Skript pridá `swp2` do VLAN 20.
 - `start_ptp.sh` spúšťa `ptp4l` napevno na `eth1`. Skript ho spustí na porte s linkou. `eth1` aj `eth2` majú hardvérové časové značky na spoločných hodinách `/dev/ptp1`.
 - NetworkManager po načítaní firmvéru skúša DHCP na `ep`, `eth1`, `eth2`. Skript ich zapíše ako nespravované (`/etc/NetworkManager/conf.d/90-tsn-unmanaged.conf`).
+- NTP na doske 1 ide cez pomalú sieť: `systemd-timesyncd` mal odchýlku desiatky ms a systémový čas doťahoval o stovky ppm. `phc2sys` to prenášal do PTP hodín a cez PTP na dosku 2, latencia v logu receivera potom kolísala o stovky µs. Preto je NTP počas TSN vypnuté.
+- Ovládač TSN občas dodá časovú značku odoslaného rámca neskoro. S limitom 10 ms z AMD konfigurácie port PTP spadol na 16 s do FAULTY. Skript dáva `ptp4l` limit 100 ms a zotavenie po 1 s.
 
 Namerané po nastavení: ping cez `ep.20` RTT asi 0,4 ms, PTP slave po ustálení `rms` 5 až 7 ns (max asi 11 ns), oneskorenie linky 303 ns.
 
