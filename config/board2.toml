@@ -35,10 +35,11 @@ voltage_limit_v = 1.0
 slew_v_s = 100
 # Zisky aj kompenzacia su odladene na motore dosky 1 (4. 11. 2026, rovnaky typ motora): pomala rampa
 # RMS 3.4 -> 0.6 deg, skok 45 deg prekmit 8.9 -> 2.2 %, ustalenie 1.27 s -> 0.13 s.
-# Tabulka coggingu plati len pre jeden konkretny motor. Pre motor dosky 2 ju treba zmerat (rampa 360 deg,
-# tools/build_cogging_table.py --out config/cogging_board2.csv), dovtedy je vypnuta.
+# Tabulka coggingu z motora dosky 2 (20. 12. 2026, rampa 360 deg pri 45 deg/s): trenie 0.114 V, cogging
+# -0.160 az +0.208 V, takmer zhodna s tabulkou dosky 1 (korelacia 0.998). Rampa RMS 2.96 -> 0.75 deg,
+# max 8.4 -> 3.0 deg.
 kfc_v = 0.11
-cogging_table = ""
+cogging_table = "config/cogging_board2.csv"
 cogging_gain = 1.0
 
 [receiver.torque_pd]
