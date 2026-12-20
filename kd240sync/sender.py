@@ -14,6 +14,12 @@ from .angle import Unwrapper
 from .controller import RampLimiter, SpeedPI
 from .timing import PeriodicLoop, SampleLog, sampling
 
+# rozbeh nastavitelny z dashboardu (prikaz 'ramp'): zrychlenie [rpm/s] a jerk [rpm/s^2];
+# bez jerku v prikaze sa pouzije RAMP_JERK_PER_ACCEL * zrychlenie (plne zrychlenie za 0,25 s)
+RAMP_LIMITS = (20.0, 2000.0)
+RAMP_JERK_MAX = 20000.0
+RAMP_JERK_PER_ACCEL = 4.0
+
 # stlpce zaznamu vzoriek sendera (sample_log_path)
 TX_SAMPLE_COLUMNS = [("k", "q"), ("t_ns", "q"), ("theta_deg", "d"), ("speed_rpm", "d"), ("u", "d"),
                      ("rpm_ref", "d"), ("rpm_set", "d")]
@@ -21,7 +27,8 @@ TX_SAMPLE_COLUMNS = [("k", "q"), ("t_ns", "q"), ("theta_deg", "d"), ("speed_rpm"
 
 def stdin_commands(q: "queue.SimpleQueue", stop_event: threading.Event, eof_stop: bool = False):
     """Cita prikazy z terminalu: 'rpm 500', 'stop', 'quit', 'ping' (watchdog dashboardu),
-    'set <kluc> <hodnota>' a 'defaults' (doladenie regulatora, kd240sync/tuning.py).
+    'set <kluc> <hodnota>' a 'defaults' (doladenie regulatora, kd240sync/tuning.py),
+    'ramp <zrychlenie rpm/s> [<jerk rpm/s^2>]' (rozbeh pri zmene rychlosti, RAMP_LIMITS).
 
     eof_stop: koniec vstupu (napr. padol dashboard, ktory sender spustil) motor zastavi.
     """
@@ -37,6 +44,17 @@ def stdin_commands(q: "queue.SimpleQueue", stop_event: threading.Event, eof_stop
                 print("rpm vyzaduje cislo")
         elif cmd == "stop":
             q.put(("rpm", 0.0))
+        elif cmd == "ramp" and len(parts) in (2, 3):
+            try:
+                a = float(parts[1])
+                j = float(parts[2]) if len(parts) == 3 else RAMP_JERK_PER_ACCEL * a
+            except ValueError:
+                print("ramp vyzaduje cisla")
+                continue
+            if not (RAMP_LIMITS[0] <= a <= RAMP_LIMITS[1] and 0.0 <= j <= RAMP_JERK_MAX):
+                print(f"ramp: zrychlenie {RAMP_LIMITS[0]:g} az {RAMP_LIMITS[1]:g} rpm/s, jerk 0 az {RAMP_JERK_MAX:g}")
+                continue
+            q.put(("ramp", (a, j)))
         elif cmd == "ping":
             q.put(("ping", 0.0))
         elif cmd in ("set", "defaults"):
@@ -45,7 +63,7 @@ def stdin_commands(q: "queue.SimpleQueue", stop_event: threading.Event, eof_stop
             stop_event.set()
             return
         else:
-            print("prikazy: rpm <cislo> | stop | set <kluc> <hodnota> | defaults | quit")
+            print("prikazy: rpm <cislo> | stop | ramp <rpm/s> [<rpm/s^2>] | set <kluc> <hodnota> | defaults | quit")
     if eof_stop:
         print("[sender] koniec vstupu -> stop", flush=True)
         stop_event.set()
@@ -62,7 +80,9 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False, watchdog_s=0.0
     unw = Unwrapper()
     log = []
     rpm_set = 0.0
-    ramp = RampLimiter(sc.ramp_rpm_s)
+    ramp = RampLimiter(sc.ramp_rpm_s, jerk_rpm_s2=sc.ramp_jerk_rpm_s2)
+    idle_rpm = float(sc.idle_rpm)
+    idle = False                    # stoji na nule: vystup 0 V, integrator vynulovany (pozri nizsie)
     mode = str(sc.mode)
     if mode not in ("library", "voltage_pi"):
         raise ValueError(f"neznamy sender.mode: {mode}")
@@ -91,7 +111,8 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False, watchdog_s=0.0
         tel.status({"src": "tx", "state": state, "fault": fault, "rpm_set": rpm_set, "rpm_ref": ramp.value,
                     "seq": seq, "overruns": loop.overruns, "max_jitter_us": loop.max_jitter_ns / 1e3,
                     "mode": mode, "rate_hz": float(sc.rate_hz), "sample_hz": float(sc.sample_hz),
-                    "max_rpm": float(sc.max_rpm), "ramp_rpm_s": float(sc.ramp_rpm_s), "sync_clock": sync,
+                    "max_rpm": float(sc.max_rpm), "ramp_rpm_s": ramp.rate, "ramp_jerk_rpm_s2": ramp.jerk,
+                    "idle": idle, "sync_clock": sync,
                     "tel_errors": tel.errors,
                     "gains": tuning.gains(pi, tuning.TX_GAINS) if pi is not None else {},
                     "gain_limits": ({k: [lo, hi] for k, (_, lo, hi) in tuning.TX_GAINS.items()}
@@ -121,6 +142,9 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False, watchdog_s=0.0
                 if kind == "rpm":
                     rpm_set = _clamp_rpm(val, sc, quiet)
                     ramp.set_target(rpm_set)
+                elif kind == "ramp":
+                    ramp.rate, ramp.jerk = val
+                    print(f"[sender] rozbeh: {ramp.rate:g} rpm/s, jerk {ramp.jerk:g} rpm/s^2", flush=True)
                 elif kind == "tune":
                     tune_msg = _tune(pi, sp, val)
                     print(f"[sender] doladenie: {tune_msg}", flush=True)
@@ -139,7 +163,18 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False, watchdog_s=0.0
                     print(f"[sender] FAULT: {fault}", flush=True)
                 break                                   # finally: motor.stop() a STOP pakety receiveru
             if pi is not None:
-                out = pi.update(ramp.update(period), rpm, period, cog(ms.theta_deg) if cog else 0.0)
+                w_ref = ramp.update(period)
+                # Na nule (rampa dobehla, motor takmer stoji) vystup 0 V: motor drzi cogging a trenie.
+                # Inak PI pri sumivej rychlosti (+-3 rpm) drzal integrator ~ -0.2 V a motor sa chvel
+                # (dashboard 20. 12. 2026). Nova ziadana rychlost stav zrusi.
+                if idle_rpm > 0 and w_ref == 0.0 and ramp.target == 0.0 and (idle or abs(rpm) < idle_rpm):
+                    if not idle:
+                        idle = True
+                        pi.reset()
+                    out = 0.0
+                else:
+                    idle = False
+                    out = pi.update(w_ref, rpm, period, cog(ms.theta_deg) if cog else 0.0)
                 motor.set_voltage_v(out)
             alpha = (ramp.value - ramp_prev) / period                  # zrychlenie rampy [rpm/s]
             pkt = protocol.Packet(seq, time.time_ns(), theta, rpm,     # cas odoslania (lat_ms receivera)

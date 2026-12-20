@@ -41,6 +41,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from kd240sync import config, telemetry, tuning  # noqa: E402
+from kd240sync.sender import RAMP_JERK_PER_ACCEL, RAMP_LIMITS  # noqa: E402
 from web.hub import COLUMNS, STATE_NAMES, Hub  # noqa: E402
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -240,12 +241,14 @@ class Dashboard:
         self.cfg_tx = config.load(args.config_tx)
         sc = self.cfg_tx.sender
         self.max_rpm = float(sc.max_rpm)
-        self.ramp = float(sc.ramp_rpm_s)
+        self.ramp = float(sc.ramp_rpm_s)                # rozbeh: zmena z dashboardu plati aj pri dalsom zapnuti
+        self.ramp_jerk = float(sc.ramp_jerk_rpm_s2)
         self.hub = Hub(seconds=30.0, sample_hz=float(sc.sample_hz) or float(sc.rate_hz))
         self.lock = threading.Lock()
         self.tx_status, self.tx_seen = {}, 0.0
         self.rx_status, self.rx_seen = {}, 0.0
         self.tx_state_prev = self.rx_state_prev = None
+        self.rx_catch_prev = False
         self.rpm_cmd = 0.0
         tel_target = f"127.0.0.1:{args.tel_port}"
         allowed = {"127.0.0.1"}
@@ -349,6 +352,7 @@ class Dashboard:
             sets = []
             for k, v in sorted(self.tx_overrides.items()):
                 sets += ["--set", f"speed_pi.{k}={v!r}"]
+            sets += ["--set", f"sender.ramp_rpm_s={self.ramp!r}", "--set", f"sender.ramp_jerk_rpm_s2={self.ramp_jerk!r}"]
             self.sender.cmd = self.tx_cmd + sets
             self.sender.start()
             self.events.add("info", "Doska 1: zapínam pohon")
@@ -374,6 +378,17 @@ class Dashboard:
         self.rpm_cmd = rpm
         self.events.add("info", f"Žiadaná rýchlosť {rpm:g} ot/min")
         return True, rpm
+
+    def set_ramp(self, rpm_s):
+        """Rozbeh pri zmene rychlosti [rpm/s]; jerk (S-krivka) = RAMP_JERK_PER_ACCEL * zrychlenie."""
+        lo, hi = RAMP_LIMITS
+        if not lo <= rpm_s <= hi:
+            return False, f"Rozbeh musí byť {lo:g} až {hi:g} ot/min/s."
+        self.ramp, self.ramp_jerk = float(rpm_s), RAMP_JERK_PER_ACCEL * float(rpm_s)
+        if self.sender.alive() and not self.sender.send(f"ramp {self.ramp!r} {self.ramp_jerk!r}"):
+            return False, "Sender neprijal príkaz."
+        self.events.add("info", f"Rozbeh {self.ramp:g} ot/min/s (S-krivka)")
+        return True, self.ramp
 
     def rx_command(self, cmd):
         if cmd not in ("reset", "enable", "disable"):
@@ -448,9 +463,10 @@ class Dashboard:
         tx_tunable = str(self.cfg_tx.sender.mode) == "voltage_pi"
         return {
             "mode": self.mode,
-            "limits": {"max_rpm": self.max_rpm, "ramp_rpm_s": self.ramp},
+            "limits": {"max_rpm": self.max_rpm, "ramp_rpm_s": self.ramp, "ramp_jerk_rpm_s2": self.ramp_jerk,
+                       "ramp_range": list(RAMP_LIMITS)},
             "tx": {"state": tx_state, "fault": tx.get("fault", ""), "rpm_set": tx.get("rpm_set", 0.0) if alive else 0.0,
-                   "rpm_ref": tx.get("rpm_ref"), "overruns": tx.get("overruns"),
+                   "rpm_ref": tx.get("rpm_ref"), "overruns": tx.get("overruns"), "idle": bool(tx.get("idle")),
                    "max_jitter_us": tx.get("max_jitter_us"), "rate_hz": tx.get("rate_hz"),
                    "sample_hz": tx.get("sample_hz"), "ctrl": tx.get("mode"),
                    "gains": self._tx_gains(tx, alive) if tx_tunable else {},
@@ -460,7 +476,8 @@ class Dashboard:
                    "reordered": rx.get("reordered"), "overruns": rx.get("overruns"),
                    "max_jitter_us": rx.get("max_jitter_us"), "rate_hz": rx.get("rate_hz"),
                    "max_error_deg": rx.get("max_error_deg"), "ctrl": rx.get("mode"), "g": rx.get("g"),
-                   "restarts": rx.get("restarts"),
+                   "restarts": rx.get("restarts"), "catching": bool(rx.get("catching")),
+                   "holding": bool(rx.get("holding")),
                    "gains": (rx.get("gains") or {}) if rx_state != "OFFLINE" else {},
                    "gain_limits": rx.get("gain_limits") or {}, "tune_msg": rx.get("tune_msg", "")},
         }
@@ -483,6 +500,13 @@ class Dashboard:
             if msg and not (rx_state == "OFFLINE" and self.rx_state_prev is None):
                 self.events.add(*msg)
             self.rx_state_prev = rx_state
+        c = bool(rx.get("catching")) and rx_state == "RUN"
+        if c != self.rx_catch_prev:
+            if c:
+                self.events.add("info", "Doska 2: dobieha motor 1 (chyba obmedzená, zarovnanie sa posúva)")
+            elif self.rx_catch_prev and rx_state == "RUN":
+                self.events.add("good", "Doska 2: dobehla motor 1, sleduje polohu")
+            self.rx_catch_prev = c
         n = rx.get("tune_n")
         if n is not None and n != self.rx_tune_n:
             if self.rx_tune_n is not None and n > self.rx_tune_n and rx.get("tune_msg"):
@@ -679,6 +703,11 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(rpm, bool) or not isinstance(rpm, (int, float)) or not math.isfinite(rpm):
                     raise ValueError("rpm musí byť konečné číslo")
                 ok, res = dash.setpoint(float(rpm))
+            elif path == "/api/ramp":
+                v = body.get("rpm_s")
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                    raise ValueError("rpm_s musí byť konečné číslo")
+                ok, res = dash.set_ramp(float(v))
             elif path == "/api/estop":
                 ok, res = dash.estop()
             elif path == "/api/rx":

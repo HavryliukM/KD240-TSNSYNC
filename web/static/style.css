@@ -211,7 +211,7 @@ input[type="range"] { width: 100%; margin: 12px 0 2px; accent-color: var(--text-
 .range-scale { display: flex; justify-content: space-between; color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums; }
 .presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 12px; }
 .presets .btn { height: 30px; padding: 0; font-size: 13px; font-variant-numeric: tabular-nums; }
-.presets .btn.zero { grid-column: span 2; }
+.presets .btn.zero { grid-column: span 4; }
 
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 5px 12px; margin: 14px 0 0; font-size: 12px; }
 .facts dt { color: var(--text-2); }
@@ -327,6 +327,23 @@ input[type="range"] { width: 100%; margin: 12px 0 2px; accent-color: var(--text-
 .meas .unit { font-size: 11px; }
 .meas .unit { color: var(--text-3); }
 .facts.net { margin-top: 0; }
+
+/* rozbeh */
+.seg.ramp { display: flex; width: 100%; }
+.seg.ramp button { flex: 1; flex-direction: column; justify-content: center; gap: 0; height: 40px; padding: 0 4px; font-size: 12px; line-height: 1.2; }
+.seg.ramp button small { font-size: 10.5px; opacity: 0.7; font-variant-numeric: tabular-nums; }
+.field-note { color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+
+/* historia zmien */
+.hist-wrap { margin-top: -4px; }
+.meas.hist { font-size: 11.5px; }
+.meas.hist td:first-child { display: table-cell; }
+.meas.hist td:first-child .t { display: block; color: var(--text-3); font-size: 10.5px; }
+.meas.hist tbody tr { cursor: pointer; }
+.meas.hist tbody tr:hover td { background: var(--raised-hover); }
+.meas.hist tbody tr[aria-selected="true"] td { background: var(--raised-hover); box-shadow: inset 0 -1px 0 var(--border-strong); }
+.meas.hist tbody tr[aria-selected="true"] td:first-child { box-shadow: inset 2px 0 0 var(--ink-btn), inset 0 -1px 0 var(--border-strong); padding-left: 6px; }
+.meas.hist .bad { color: var(--critical, #c62828); font-weight: 600; }
 
 /* KPI dlazdice synchronizacie */
 .kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; margin-top: 12px; background: var(--border); border-radius: var(--radius-sm); overflow: hidden; }

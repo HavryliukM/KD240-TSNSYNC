@@ -20,6 +20,8 @@ timeout_ms = 50
 direction = 1                # ak sa motor 2 tociv opacnom smere, daj -1 (najprv s malym momentom!)
 ratio = 1.0
 max_error_deg = 60
+catchup_deg = 15             # zapnutie za behu: motor 2 dobieha s chybou najviac 15 deg (inak FAULT pri 400 ot/min)
+catchup_s = 0.3
 sample_hz = 2000             # synchronizovane vzorkovanie ako v board1.toml
 sync_clock = true
 control_phase_ms = 1.0       # riadenie 1 ms po odoslani paketu senderom (oneskorenie siete ~0.1 az 0.4 ms)
@@ -29,13 +31,13 @@ log_path = "receiver_log.csv"
 [receiver.voltage_pd]
 # Odladene na doske 29. 10. 2026 (loopback, sender 50 / 100 / -100 rpm): RMS chyby 1.29 deg, max 9.1 deg.
 # Vystup je napatie [V]; ustalene otacky su asi 450 rpm na V nad mrtvym pasmom 0.09 V, teda limit
-# 1.0 V staci na asi 400 rpm. Pre rychlejsi sender zvys voltage_limit_v (stojaci motor odoberie asi 0.33 A na 1 V).
+# 1.0 V stacil na asi 400 rpm, 1.5 V na ~620 rpm (stojaci motor odoberie asi 0.33 A na 1 V).
 kp_v_per_deg = 0.028
 kd_v_per_dps = 0.0010
 ki_v_per_deg_s = 0.05
 kff_v_per_dps = 0.00037
 i_limit_v = 0.3
-voltage_limit_v = 1.0
+voltage_limit_v = 1.5          # 21. 12. 2026 z 1.0: pri 400 ot/min chybala rezerva (chyba > 60 deg pri 480)
 slew_v_s = 100
 # Zisky aj kompenzacia su odladene na tomto motore, vtedy pripojenom k doske 1 (4. 11. 2026): pomala rampa
 # RMS 3.4 -> 0.6 deg, skok 45 deg prekmit 8.9 -> 2.2 %, ustalenie 1.27 s -> 0.13 s.
@@ -48,6 +50,10 @@ cogging_gain = 1.0
 # Priama vazba na zrychlenie rampy sendera (paket alpha_rpm_s), z modelu motora tau * kff = 0.06 * 0.00037.
 # 20. 12. 2026 (sync3): zaostavanie pri rampe 500 ot/min/s 2 az 3 deg zmizlo, zmeny rychlosti RMS 1.96 -> 1.23 deg.
 kaff_v_per_dps2 = 2.2e-5
+# Drzanie pri stati (21. 12. 2026): motor 1 stoji a chyba do 1 deg -> 0 V, integrator 0. Bez toho motor 2 na nule
+# kmital +-1 deg (kvantovanie polohy) s +-0.13 V pri ~22 Hz.
+hold_deg = 1.0
+hold_dps = 30
 
 [receiver.torque_pd]
 # Nepouziva sa (mode = "voltage_pd"). Startovacie hodnoty zo SIMULACIE, nie z realneho motora.

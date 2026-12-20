@@ -20,8 +20,10 @@ mode = "voltage_pi"          # vlastny regulator rychlosti cez napatie ([speed_p
 # 500 Hz od 20. 12. 2026 (experiment D, oba motory): synchronizmus RMS 0.55 deg, 200 Hz 0.79, 100 Hz 0.99
 rate_hz = 500
 initial_rpm = 0
-max_rpm = 500                # napatie je obmedzene na 1,5 V (asi 620 ot/min); receiver ma limit 1,0 V (~400)
-ramp_rpm_s = 500
+max_rpm = 500                # napatie je obmedzene na 1,5 V (asi 620 ot/min), receiver tiez 1,5 V
+ramp_rpm_s = 250             # mäkký rozbeh (21. 12. 2026): 500 ot/min/s bolo pri zmene smeru prudke
+ramp_jerk_rpm_s2 = 1000      # S-krivka: plne zrychlenie az po 0,25 s, bez skokov v alpha_rpm_s
+idle_rpm = 5                 # na nule (rampa dobehla, pod 5 ot/min) 0 V, PI vynulovany: motor sa nechveje
 min_rpm_warn = 0             # varovanie 'pod 250 rpm sa nemusi rozbehnut' plati len pre rezim library
 # Synchronizovane vzorkovanie (README): poloha a rychlost kazdych 0.5 ms na mriezke casu PTP, riadenie a paket
 # kazdu 10. vzorku. Zaznam vzoriek: sample_log_path = "tx_samples.csv" (alebo prepisat pri spusteni).

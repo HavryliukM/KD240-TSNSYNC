@@ -51,6 +51,9 @@ DEFAULTS = {
         "initial_rpm": 0.0,
         "max_rpm": 2000.0,
         "ramp_rpm_s": 500.0,      # max. zrychlenie ziadanej rychlosti, 0 = bez rampy
+        "ramp_jerk_rpm_s2": 0.0,  # max. zmena zrychlenia (S-krivka), 0 = linearna rampa
+        # voltage_pi: pod touto rychlostou pri ziadanej 0 (rampa dobehla) vystup 0 V a PI sa vynuluje, 0 = vypnute
+        "idle_rpm": 0.0,
         "min_rpm_warn": 250.0,    # pod tuto rychlost sa motor nemusi rozbehnut
         "spin_us": 0,
         "log_path": "",
@@ -84,6 +87,11 @@ DEFAULTS = {
         "direction": 1,           # +1 rovnaky smer, -1 opacny
         "ratio": 1.0,             # prevod (elektronicky prevod)
         "max_error_deg": 90.0,    # nad touto chybou -> FAULT a motor sa uvolni
+        # Dobiehanie po zapnuti (WAIT -> RUN): kym chyba neostane catchup_s pod catchup_deg, zarovnanie
+        # sa posuva tak, aby chyba nepresiahla catchup_deg. Motor 2 sa rozbehne za motorom 1 bez poruchy
+        # 'chyba polohy' (20. 12. 2026: zapnutie pri 400 ot/min -> +62 deg). 0 = vypnute.
+        "catchup_deg": 0.0,
+        "catchup_s": 0.3,
         "mode": "torque_pd",      # torque_pd | voltage_pd | speed_p (na doske pouzi voltage_pd, pozri IMPROVMENTS.md)
         "spin_us": 0,
         "log_path": "",
@@ -120,6 +128,9 @@ DEFAULTS = {
                        # priama vazba na zrychlenie rampy sendera (paket alpha_rpm_s) [V na deg/s^2], 0 = vypnute;
                        # z modelu motora tau * kff = 0.06 s * 0.00037 = 2.2e-5
                        "kaff_v_per_dps2": 0.0,
+                       # drzanie pri stati (TorquePD): motor 1 stoji (|w| <= hold_dps, bez zrychlenia) a chyba
+                       # do hold_deg -> vystup 0, integrator 0; koniec pri chybe nad 2 * hold_deg. 0 = vypnute
+                       "hold_deg": 0.0, "hold_dps": 30.0,
                        # tabulka coggingu (tools/build_cogging_table.py), "" = vypnute; gain na postupne zapnutie
                        "cogging_table": "", "cogging_gain": 1.0},
         "speed_p": {"kp_rpm_per_deg": 5.0, "max_rpm": 1500.0},

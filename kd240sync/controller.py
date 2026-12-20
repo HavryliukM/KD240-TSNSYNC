@@ -1,4 +1,6 @@
 """Polohove regulatory pre motor 2. Jednotky: stupne, stupne/s, ampery."""
+import math
+
 
 
 def _clamp(x, lo, hi):
@@ -18,24 +20,45 @@ class TorquePD:
     Linearny prechod do fc_w0 [deg/s] zabrani preklapaniu +-kfc pri w_ref blizko nuly.
 
     Rovnaka trieda sluzi aj pre napatovy rezim (voltage_pd): jednotky vystupu su potom volty.
+
+    Drzanie pri stati (hold_deg > 0): ked motor 1 stoji (|w_ref| <= hold_dps, nulove zrychlenie) a chyba je
+    do hold_deg, vystup ide na nulu a integrator sa vynuluje. Motor drzi cogging a trenie. Bez toho PD(I) pri
+    kvantovani polohy 1 deg kmital okolo nuly +-1 deg (~22 Hz, +-0.13 V; dashboard 20. 12. 2026).
+    Drzanie skonci, ked chyba prekroci 2 * hold_deg alebo sa motor 1 pohne.
     """
 
     def __init__(self, kp, kd, ki=0.0, limit_a=0.3, slew_a_s=50.0, i_limit_a=0.05, deadband_deg=0.0,
-                 kff=0.0, kfc=0.0, fc_w0_dps=10.0, kaff=0.0):
+                 kff=0.0, kfc=0.0, fc_w0_dps=10.0, kaff=0.0, hold_deg=0.0, hold_dps=0.0):
         self.kp, self.kd, self.ki, self.kff = kp, kd, ki, kff
         self.kaff = float(kaff)
         self.kfc, self.fc_w0 = float(kfc), max(1e-6, float(fc_w0_dps))
         self.deadband = float(deadband_deg)
+        self.hold_deg, self.hold_dps = float(hold_deg), float(hold_dps)
         self.limit, self.slew, self.i_limit = limit_a, slew_a_s, i_limit_a
         self.reset()
 
     def reset(self):
         self.integ = 0.0
         self.out = 0.0
+        self.holding = False
+
+    def _hold(self, e_deg, w_ref_dps, a_ref_dps2):
+        still = abs(w_ref_dps) <= self.hold_dps and abs(a_ref_dps2) < 1.0
+        if self.holding:
+            if not still or abs(e_deg) > 2.0 * self.hold_deg:
+                self.holding = False
+        elif still and abs(e_deg) <= self.hold_deg:
+            self.holding = True
+        return self.holding
 
     def update(self, e_deg, w_err_dps, dt, w_ref_dps=0.0, u_ff=0.0, a_ref_dps2=0.0):
         """u_ff = dalsi dopredny clen vo vystupnych jednotkach (napr. tabulka coggingu podla uhla),
         a_ref_dps2 = ziadane zrychlenie [deg/s^2] pre clen kaff."""
+        if self.hold_deg > 0.0 and self._hold(e_deg, w_ref_dps, a_ref_dps2):
+            self.integ = 0.0
+            step = self.slew * dt
+            self.out = _clamp(0.0, self.out - step, self.out + step)
+            return self.out
         # mala mrtva zona okolo nuly: kvantovanie enkodera by inak v kluzi vyrabalo
         # trvale mikro-kmity momentu (motor sa 'chvie' na -0.1 rpm)
         e_raw = e_deg
@@ -120,11 +143,18 @@ class SpeedPI:
 
 
 class RampLimiter:
-    """Obmedzuje zrychlenie ziadanej rychlosti [rpm/s], aby skok nezhodil sledovanie."""
+    """Obmedzuje zrychlenie ziadanej rychlosti [rpm/s], aby skok nezhodil sledovanie.
 
-    def __init__(self, rate_rpm_s, value=0.0):
+    jerk_rpm_s2 > 0 obmedzi aj zmenu zrychlenia (S-krivka): rozbeh zacne a skonci plynulo, zrychlenie (paket
+    alpha_rpm_s pre kaff receivera) nema skoky. Zrychlenie sa riadi krivkou a_max(d) = sqrt(2 * jerk * |d|),
+    po ktorej klesne na nulu presne v cieli (d = zvysok do cielovej rychlosti), takze rychlost neprekmitne.
+    """
+
+    def __init__(self, rate_rpm_s, value=0.0, jerk_rpm_s2=0.0):
         self.rate = float(rate_rpm_s)
+        self.jerk = float(jerk_rpm_s2)
         self.target = self.value = float(value)
+        self.accel = 0.0
 
     def set_target(self, rpm):
         self.target = float(rpm)
@@ -132,11 +162,26 @@ class RampLimiter:
     def jump(self, rpm=0.0):
         """Okamzite nastavenie (napr. po STOP), bez rampy."""
         self.target = self.value = float(rpm)
+        self.accel = 0.0
 
     def update(self, dt):
         if self.rate <= 0:                      # 0 = rampa vypnuta
             self.value = self.target
+            self.accel = 0.0
             return self.value
-        step = self.rate * dt
-        self.value += max(-step, min(step, self.target - self.value))
+        d = self.target - self.value
+        if self.jerk <= 0:                      # linearna rampa
+            step = self.rate * dt
+            self.value += max(-step, min(step, d))
+            return self.value
+        jstep = self.jerk * dt
+        if abs(d) <= 0.5 * jstep * dt and abs(self.accel) <= jstep:
+            self.value, self.accel = self.target, 0.0
+            return self.value
+        a_des = math.copysign(min(self.rate, math.sqrt(2.0 * self.jerk * abs(d))), d)
+        self.accel += max(-jstep, min(jstep, a_des - self.accel))
+        nv = self.value + self.accel * dt
+        if (self.target - nv) * d < 0:          # presiel by cez ciel
+            nv, self.accel = self.target, 0.0
+        self.value = nv
         return self.value

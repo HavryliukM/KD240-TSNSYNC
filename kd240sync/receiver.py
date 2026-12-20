@@ -119,7 +119,8 @@ def make_controller(rc, sc=None):
         # trenie nesmie zabrat viac nez polovicu rozsahu vystupu, inak by spatna vazba nemala rezervu
         kfc = max(0.0, min(float(v.kfc_v), 0.5 * limit))
         return TorquePD(kp, kd, ki, limit, slew, v.i_limit_v, v.deadband_deg, kff=v.kff_v_per_dps,
-                        kfc=kfc, fc_w0_dps=v.fc_w0_dps, kaff=v.kaff_v_per_dps2)
+                        kfc=kfc, fc_w0_dps=v.fc_w0_dps, kaff=v.kaff_v_per_dps2,
+                        hold_deg=v.hold_deg, hold_dps=v.hold_dps)
     if rc.mode == "speed_p":
         s = rc.speed_p
         return SpeedP(s.kp_rpm_per_deg, s.max_rpm)
@@ -172,6 +173,9 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
     rx = RxThread(sock, stop_event)
     log = []
     state = WAIT
+    catchup_deg = float(rc.catchup_deg)
+    catchup = 0.0           # cas [s], odkedy je chyba pri dobiehani pod catchup_deg
+    catching = False        # dobieha po zapnuti: zarovnanie sa posuva, chyba nepresiahne catchup_deg
     off_remote = off_local = 0.0
     out = ref = 0.0
     err_sq = 0.0
@@ -199,7 +203,8 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
                     "overruns": loop.overruns, "max_jitter_us": loop.max_jitter_ns / 1e3,
                     "mode": str(rc.mode), "rate_hz": float(rc.rate_hz), "sample_hz": float(rc.sample_hz),
                     "max_error_deg": max_err, "timeout_ms": float(rc.timeout_ms), "sync_clock": sync,
-                    "tel_errors": tel.errors, "restarts": rx.stream,
+                    "tel_errors": tel.errors, "restarts": rx.stream, "catching": catching,
+                    "holding": bool(getattr(ctrl, "holding", False)),
                     "gains": tuning.gains(ctrl, tuning.RX_GAINS) if tunable else {},
                     "gain_limits": {k: [lo, hi] for k, (_, lo, hi) in tuning.RX_GAINS.items()} if tunable else {},
                     "tune_msg": tune_msg, "tune_n": tune_n})
@@ -240,7 +245,7 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
     def control(now, t_ns, ms, local):
         """Jeden cyklus riadenia (rate_hz) s poslednym prijatym paketom."""
         nonlocal state, off_remote, off_local, out, ref, err_sq, err_n, err_max, fault_reason, last_print
-        nonlocal stream
+        nonlocal stream, catching, catchup
         snap, lat_ms, stream_now = rx.snapshot()
         rpm = guard.update(now / 1e9, ms.speed_rpm, local)
         if state in (FAULT, OFF):
@@ -277,6 +282,7 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
             off_remote, off_local = remote, local                # zarovnanie bez skoku
             ctrl.reset()
             sup.reset()
+            catching, catchup = catchup_deg > 0, 0.0
             state = RUN
             if not quiet:
                 print("[receiver] RUN (zarovnane)", flush=True)
@@ -284,6 +290,19 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
         w_ref = sign * ratio * pkt.omega_rpm * 6.0
         a_ref = sign * ratio * pkt.alpha_rpm_s * 6.0
         err = ref - local
+        if catching:
+            if abs(err) > catchup_deg:          # posun zarovnania: chyba ostane na hranici, motor 2 dobieha
+                slip = err - math.copysign(catchup_deg, err)
+                off_local -= slip
+                ref -= slip
+                err -= slip
+                catchup = 0.0
+            else:
+                catchup += dt
+                if catchup >= float(rc.catchup_s):
+                    catching = False
+                    if not quiet:
+                        print(f"[receiver] dobehol motor 1, chyba {err:+.1f} deg", flush=True)
         if torque_mode:
             out = ctrl.update(err, w_ref - rpm * 6.0, dt, w_ref,
                               cog(ms.theta_deg) if cog else 0.0, a_ref)

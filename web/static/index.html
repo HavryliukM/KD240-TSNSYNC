@@ -62,18 +62,28 @@
         <input type="range" id="spSlider" min="-500" max="500" step="10" value="0" aria-label="Žiadaná rýchlosť posuvníkom">
         <div class="range-scale"><span id="rangeMin">−500</span><span>0</span><span id="rangeMax">500</span></div>
         <div class="presets" id="presets" role="group" aria-label="Rýchle hodnoty (použijú sa hneď)">
+          <button class="btn" type="button" data-rpm="-400">−400</button>
           <button class="btn" type="button" data-rpm="-200">−200</button>
           <button class="btn" type="button" data-rpm="-100">−100</button>
           <button class="btn" type="button" data-rpm="100">100</button>
           <button class="btn" type="button" data-rpm="200">200</button>
           <button class="btn" type="button" data-rpm="300">300</button>
           <button class="btn" type="button" data-rpm="400">400</button>
+          <button class="btn" type="button" data-rpm="500">500</button>
           <button class="btn zero" type="button" data-rpm="0">0 · zastaviť rampou</button>
         </div>
         <p class="help" id="spHelp">Enter alebo Použiť odošle hodnotu. Rýchle hodnoty sa použijú hneď. Po každej zmene sa vpravo vyhodnotí odozva.</p>
+        <div class="field-label"><span id="rampLabel">Rozbeh pri zmene</span><span class="field-note" id="rampNote">–</span></div>
+        <div class="seg ramp" role="group" aria-labelledby="rampLabel" id="rampSeg">
+          <button type="button" data-ramp="100" aria-pressed="false">Pomalý<small>100</small></button>
+          <button type="button" data-ramp="250" aria-pressed="false">Mäkký<small>250</small></button>
+          <button type="button" data-ramp="500" aria-pressed="false">Stredný<small>500</small></button>
+          <button type="button" data-ramp="1000" aria-pressed="false">Rýchly<small>1000</small></button>
+        </div>
+        <p class="help">ot/min za sekundu, S-krivka: zrýchlenie narastá a klesá plynulo. Platí hneď aj pri ďalšom zapnutí.</p>
         <dl class="facts">
           <dt>Aktívna žiadaná</dt><dd id="fSet">–</dd>
-          <dt>Rampa</dt><dd id="fRamp">–</dd>
+          <dt>Rozbeh</dt><dd id="fRamp">–</dd>
           <dt>Regulátor</dt><dd id="fTxCtrl">–</dd>
         </dl>
       </section>
@@ -89,6 +99,7 @@
           <button class="btn" id="rxReset" type="button">Reset poruchy</button>
         </div>
         <dl class="facts">
+          <dt>Režim</dt><dd id="fRxMode">–</dd>
           <dt>Regulátor</dt><dd id="fRxCtrl">–</dd>
           <dt>Limit odchýlky</dt><dd id="fRxLimit">–</dd>
         </dl>
@@ -242,6 +253,23 @@
             <div class="row"><span class="k">Najväčšia odchýlka polohy</span><span class="v" id="sEmax">–</span><span class="s">počas zmeny</span></div>
           </div>
           <p class="help" id="stepNote">–</p>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="histTitle">
+        <header><h2 id="histTitle">Posledné zmeny</h2><button class="btn small" id="histCsv" type="button" hidden title="Uloží všetky merania z tabuľky do CSV">CSV</button></header>
+        <p class="help" id="histEmpty">Každá zmena žiadanej rýchlosti sa sem zapíše po ustálení (najviac 10). Klik na riadok ju ukáže v grafe.</p>
+        <div class="hist-wrap" id="histWrap" hidden>
+          <table class="meas hist" aria-label="Posledných 10 zmien žiadanej rýchlosti">
+            <thead><tr>
+              <th scope="col">Zmena <span class="unit">ot/min</span></th>
+              <th scope="col" title="Trvanie rampy žiadanej rýchlosti">Rampa</th>
+              <th scope="col" title="Kedy sa motor 2 ustálil (od začiatku zmeny)">Ustál. 2</th>
+              <th scope="col" title="Motor 2 voči motoru 1 pri prechode 50 % zmeny; − zaostáva">M2↔M1</th>
+              <th scope="col" title="Najväčšia odchýlka polohy počas zmeny">Max</th>
+            </tr></thead>
+            <tbody id="histBody"></tbody>
+          </table>
         </div>
       </section>
 

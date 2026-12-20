@@ -231,6 +231,7 @@
     g: 1,
     det: { prev: NaN, start: null, v0: NaN, lastChange: 0, lastValid: -Infinity },
     lastStep: null,
+    history: [],             // poslednych HIST_N vyhodnotenych zmien (najnovsia prva)
     shownStep: null,
     cursors: [],
     hoverX: null,
@@ -808,7 +809,10 @@
     const src = buf.slice(i0, i1);
     const res = analyzeStep(src, start, v0, v1);
     S.lastStep = { src, start, end, v0, v1, res, when: new Date() };
+    S.history.unshift(S.lastStep);
+    if (S.history.length > HIST_N) S.history.length = HIST_N;
     renderStep();
+    renderHistory();
     if ($("trigChk").checked) {
       $("trigChk").checked = false;
       showStep(S.lastStep);
@@ -921,6 +925,63 @@
     $("sEmax").textContent = Number.isFinite(r.emax) ? `${fmt(r.emax, 2)}°` + (Number.isFinite(r.mmax) ? ` (≈ ${fmtMs(r.mmax)})` : "") : "–";
     $("stepNote").textContent = `Časy od začiatku zmeny žiadanej (rampa ${Number.isFinite(r.rampS) ? fmt(r.rampS * 1000, 0) + " ms" : "–"}). ` +
       "Oneskorenie: + = motor prešiel 50 % zmeny neskôr než žiadaná. Rýchlosti vyhladené 10 ms centrovane, bez posunu.";
+  }
+
+  // ---------- historia zmien ----------
+  const HIST_N = 10;
+  function hms(d) {
+    return [d.getHours(), d.getMinutes(), d.getSeconds()].map((x) => String(x).padStart(2, "0")).join(":");
+  }
+  function renderHistory() {
+    const h = S.history;
+    $("histEmpty").hidden = h.length > 0;
+    $("histWrap").hidden = !h.length;
+    $("histCsv").hidden = !h.length;
+    const sec = (v) => (Number.isFinite(v) ? fmt(v, v < 10 ? 2 : 1) + " s" : "–");
+    $("histBody").replaceChildren(...h.map((st) => {
+      const r = st.res, tr = document.createElement("tr");
+      tr.setAttribute("aria-selected", String(st === S.lastStep));
+      tr.tabIndex = 0;
+      const c0 = document.createElement("td");
+      c0.append(document.createTextNode(`${fmt(st.v0, 0)} → ${fmt(st.v1, 0)}`), span("t", hms(st.when)));
+      const lead = -r.m2m1 * 1000;
+      const cells = [
+        sec(r.rampS),
+        Number.isFinite(r.m2.settle) ? sec(r.m2.settle) : "neustál.",
+        Number.isFinite(lead) ? fmtSigned(lead, Math.abs(lead) >= 10 ? 0 : 1) + " ms" : "–",
+        Number.isFinite(r.emax) ? fmt(r.emax, 1) + "°" : "–",
+      ].map((t) => { const td = document.createElement("td"); td.textContent = t; return td; });
+      if (Number.isFinite(r.emax) && S.status && r.emax > 0.5 * (S.status.rx.max_error_deg || 60)) cells[3].className = "bad";
+      if (!Number.isFinite(r.m2.settle)) cells[1].className = "bad";
+      tr.append(c0, ...cells);
+      tr.title = `Motor 1: oneskorenie ${fmtSigned(r.m1.lag * 1000, 1)} ms, prekmit ${fmt(r.m1.over, 1)} %\n` +
+        `Motor 2: oneskorenie ${fmtSigned(r.m2.lag * 1000, 1)} ms, prekmit ${fmt(r.m2.over, 1)} %`;
+      const pick = () => { S.lastStep = st; renderStep(); renderHistory(); showStep(st); };
+      tr.addEventListener("click", pick);
+      tr.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); } });
+      return tr;
+    }));
+  }
+  function exportHistory() {
+    const cols = ["cas", "z_rpm", "na_rpm", "rampa_s", "m1_oneskorenie_ms", "m2_oneskorenie_ms", "m1_nabeh_ms", "m2_nabeh_ms",
+      "m1_prekmit_pct", "m2_prekmit_pct", "m1_ustalenie_ms", "m2_ustalenie_ms", "m2_voci_m1_ms", "m2_voci_m1_poloha_ms",
+      "max_odchylka_deg"];
+    const n = (v, d) => (Number.isFinite(v) ? v.toFixed(d) : "");
+    const lines = [cols.join(",")];
+    for (const st of [...S.history].reverse()) {
+      const r = st.res;
+      lines.push([hms(st.when), n(st.v0, 0), n(st.v1, 0), n(r.rampS, 3), n(r.m1.lag * 1e3, 2), n(r.m2.lag * 1e3, 2),
+        n(r.m1.rise * 1e3, 1), n(r.m2.rise * 1e3, 1), n(r.m1.over, 2), n(r.m2.over, 2), n(r.m1.settle * 1e3, 0),
+        n(r.m2.settle * 1e3, 0), n(-r.m2m1 * 1e3, 2), n(r.mmean, 2), n(r.emax, 3)].join(","));
+    }
+    const blob = new Blob([lines.join("\n") + "\n"], { type: "text/csv" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `kd240_zmeny_${new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19)}.csv`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
 
   // ---------- rezimy osciloskopu ----------
@@ -1055,7 +1116,14 @@
     showFault($("txFault"), st.tx.state === "FAULT" ? st.tx.fault : "");
     showFault($("rxFault"), st.rx.state === "FAULT" ? st.rx.fault : "");
     $("fSet").textContent = running ? `${fmt(st.tx.rpm_set, 0)} ot/min` : "–";
-    $("fRamp").textContent = `${fmt(st.limits.ramp_rpm_s, 0)} ot/min/s`;
+    const ra = st.limits.ramp_rpm_s, rj = st.limits.ramp_jerk_rpm_s2;
+    $("fRamp").textContent = `${fmt(ra, 0)} ot/min/s` + (rj > 0 ? " · S-krivka" : " · lineárna");
+    const t400 = 400 / ra + (rj > 0 ? ra / rj : 0);
+    $("rampNote").textContent = `0 → 400 za ${fmt(t400, 1)} s`;
+    for (const b of document.querySelectorAll("#rampSeg button")) b.setAttribute("aria-pressed", String(+b.dataset.ramp === ra));
+    if (running && st.tx.idle) $("fSet").textContent = `${fmt(st.tx.rpm_set, 0)} ot/min · stojí, 0 V`;
+    $("fRxMode").textContent = st.rx.state !== "RUN" ? "–" : st.rx.catching ? "dobieha motor 1"
+      : st.rx.holding ? "drží na nule (0 V)" : "sleduje polohu";
     $("fTxCtrl").textContent = st.tx.ctrl ? `${st.tx.ctrl} · ${hz(st.tx.rate_hz)}` : "–";
     $("fRxCtrl").textContent = st.rx.ctrl ? `${st.rx.ctrl} · ${hz(st.rx.rate_hz)}` : "–";
     $("fRxLimit").textContent = st.rx.max_error_deg != null ? `${fmt(st.rx.max_error_deg, 0)}°` : "–";
@@ -1310,6 +1378,13 @@
   for (const b of document.querySelectorAll("#presets button")) {
     b.addEventListener("click", () => applySetpoint(+b.dataset.rpm));
   }
+  for (const b of document.querySelectorAll("#rampSeg button")) {
+    b.addEventListener("click", async () => {
+      const r = await post("/api/ramp", { rpm_s: +b.dataset.ramp });
+      if (r) toast(`Rozbeh ${b.dataset.ramp} ot/min/s`);
+    });
+  }
+  $("histCsv").addEventListener("click", exportHistory);
   $("rxToggle").addEventListener("click", (ev) => post("/api/rx", { cmd: ev.currentTarget.dataset.cmd || "disable" }));
   $("rxReset").addEventListener("click", () => post("/api/rx", { cmd: "reset" }));
 
