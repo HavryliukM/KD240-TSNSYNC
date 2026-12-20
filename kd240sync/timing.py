@@ -4,13 +4,33 @@ import os
 import time
 
 
+# Na KD240 su vsetky prerusenia TSN (ep_mcdma_*) na jadre 0. Proces so SCHED_FIFO 50, ktory na nom
+# bezi dlhsie (napr. zapis CSV na konci behu), zdrzi dorucenie casovej znacky odoslaneho ramca a ptp4l
+# hlasi "timed out while polling for tx timestamp" (20. 12. 2026: 3 s zataze jadra 0 -> 2 vypadky,
+# jadra 1 az 3 -> ziadny).
+TSN_IRQ_CPU = 0
+
+
+def rt_cpus(cpus) -> set:
+    """Jadra pre RT proces: vsetky okrem jadra s preruseniami TSN, ak nejake ostane."""
+    rest = set(cpus) - {TSN_IRQ_CPU}
+    return rest or set(cpus)
+
+
 def try_realtime(priority: int = 50) -> bool:
-    """Skusi SCHED_FIFO (vyzaduje root). Vrati True ak sa podarilo."""
+    """Skusi SCHED_FIFO (vyzaduje root) a presunie proces mimo jadra TSN. Vrati True ak sa podarilo.
+
+    Volat pred vytvorenim vlakien: nove vlakna zdedia prioritu aj jadra.
+    """
     try:
         os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(priority))
-        return True
     except (PermissionError, AttributeError, OSError):
         return False
+    try:
+        os.sched_setaffinity(0, rt_cpus(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    return True
 
 
 def freeze_gc() -> None:

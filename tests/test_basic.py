@@ -104,3 +104,10 @@ def test_freeze_gc_disables_collector():
     finally:
         gc.unfreeze()
         gc.enable()
+
+
+def test_rt_cpus_skip_tsn_irq_core():
+    from kd240sync.timing import rt_cpus
+    assert rt_cpus({0, 1, 2, 3}) == {1, 2, 3}
+    assert rt_cpus({0}) == {0}
+    assert rt_cpus({2, 3}) == {2, 3}
