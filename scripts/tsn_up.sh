@@ -15,8 +15,9 @@
 #     receivera), ktore porovnava CLOCK_REALTIME oboch dosiek.
 #  7. vypne NTP na oboch doskach. Na doske 1 ide NTP cez pomalu siet za dalsim NAT, systemd-timesyncd
 #     mal odchylku desiatky ms a systemovy cas doladoval az o stovky ppm; PTP hodiny to cez phc2sys
-#     prenasali na dosku 2 (20. 12. 2026). Casovou zakladnou je systemovy cas dosky 1 v case spustenia.
-#     Ked TSN nemeras: sudo timedatectl set-ntp true
+#     prenasali na dosku 2 (20. 12. 2026). Doska 1 sa pred vypnutim raz zosynchronizuje z NTP a vynuluje
+#     frekvencnu korekciu jadra, ktoru po sebe nechal timesyncd. Casovou zakladnou je potom systemovy cas
+#     dosky 1 s vlastnym kristalom. Ked TSN nemeras: sudo timedatectl set-ntp true
 # ptp4l a phc2sys bezia s SCHED_FIFO 60, nad sender/receiver s --rt (SCHED_FIFO 50).
 # Poradie: vzdy najprv doska 1, potom doska 2 (slave pri starte skoci na cas mastra).
 # Logy: ~/.local/log/ptplog (slave vypisuje "rms" v ns), ~/.local/log/phc2syslog (offset systemoveho casu).
@@ -77,9 +78,34 @@ sudo pkill -x phc2sys 2>/dev/null || true
 sudo pkill -x ptp4l 2>/dev/null || true
 sleep 0.5
 if [ "$1" = 1 ] && [ "$(timedatectl show -p NTPSynchronized --value)" != yes ]; then
-  echo "POZOR: systemovy cas dosky 1 nie je synchronizovany z NTP, casova zakladna nebude presne UTC"
+  # NTP je vypnute z minuleho spustenia: doska 1 sa raz zosynchronizuje, aby casova zakladna bola blizko UTC
+  echo "== NTP: jednorazova synchronizacia dosky 1 (najviac 60 s)"
+  sudo timedatectl set-ntp true
+  for _ in $(seq 1 60); do
+    [ "$(timedatectl show -p NTPSynchronized --value)" = yes ] && break
+    sleep 1
+  done
+  if [ "$(timedatectl show -p NTPSynchronized --value)" != yes ]; then
+    echo "POZOR: NTP sa nezosynchronizovalo, casova zakladna nebude presne UTC (synchronizacii dosiek to nevadi)"
+  fi
 fi
 sudo timedatectl set-ntp false
+if [ "$1" = 1 ]; then
+  # timesyncd po sebe necha v jadre frekvencnu korekciu odhadnutu cez pomalu siet (namerane -170 ppm),
+  # ktoru by phc2sys preniesol do PTP hodin oboch dosiek. Nula zodpoveda samotnemu kristalu (desiatky ppm).
+  # struct timex: modes na 0, freq na 16, status na 40, tick na 88 (64-bit)
+  sudo python3 - <<'PYEOF'
+import ctypes, os, struct
+libc = ctypes.CDLL(None, use_errno=True)
+buf = ctypes.create_string_buffer(208)
+struct.pack_into("I", buf, 0, 0x0002 | 0x0010 | 0x4000)  # ADJ_FREQUENCY | ADJ_STATUS | ADJ_TICK
+struct.pack_into("q", buf, 16, 0)
+struct.pack_into("i", buf, 40, 0x0040)                     # STA_UNSYNC: vypne PLL jadra
+struct.pack_into("q", buf, 88, 1000000 // os.sysconf("SC_CLK_TCK"))
+if libc.adjtimex(buf) < 0:
+    raise OSError(ctypes.get_errno(), "adjtimex")
+PYEOF
+fi
 sudo bash -c "nohup chrt -f 60 ptp4l -P -2 -H -i $PORT -f $CONF $PTPOPT > $LOGDIR/ptplog 2>&1 &"
 sleep 2
 pgrep -x ptp4l >/dev/null || { echo "CHYBA: ptp4l nebezi, pozri $LOGDIR/ptplog"; exit 1; }

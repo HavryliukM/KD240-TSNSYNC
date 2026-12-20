@@ -423,7 +423,7 @@ scripts/tsn_up.sh 1      # doska 1 (sender, PTP grandmaster, časová základňa
 scripts/tsn_up.sh 2      # doska 2 (receiver, PTP slave, systémový čas z PTP)
 ```
 
-`phc2sys` na doske 1 nastavuje PTP hodiny podľa systémového času, na doske 2 systémový čas podľa PTP hodín. Obe dosky tak majú rovnaký `CLOCK_REALTIME`, z ktorého receiver počíta jednosmerné oneskorenie (`lat_ms`). Časovou základňou je systémový čas dosky 1 v čase spustenia (po štarte ho nastaví NTP). NTP ostáva vypnuté aj na doske 1; keď TSN nemeriaš, zapneš ho `sudo timedatectl set-ntp true`.
+`phc2sys` na doske 1 nastavuje PTP hodiny podľa systémového času, na doske 2 systémový čas podľa PTP hodín. Obe dosky tak majú rovnaký `CLOCK_REALTIME`, z ktorého receiver počíta jednosmerné oneskorenie (`lat_ms`). Časovou základňou je systémový čas dosky 1: skript ho pred meraním raz zosynchronizuje z NTP (najviac 60 s), potom NTP vypne a vynuluje frekvenčnú korekciu jadra, ktorú po sebe nechal `systemd-timesyncd` (namerané −170 ppm; všetky servá PTP potom bežali na +158 ppm). Ďalej čas dosky 1 beží podľa vlastného kryštálu. Keď TSN nemeriaš, NTP zapneš `sudo timedatectl set-ntp true`.
 
 Prečo nestačí samotný postup od AMD (overené 20. 12. 2026):
 
