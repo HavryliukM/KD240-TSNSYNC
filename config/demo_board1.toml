@@ -1,0 +1,22 @@
+# DEMO dashboardu na PC (web/server.py --mode demo): ako board1.toml, ale simulovany motor na localhost.
+[network]
+bind_ip = "127.0.0.1"
+peer_ip = "127.0.0.1"
+port = 5005
+
+[motor]
+backend = "sim"
+[motor.sim]
+cog_v = 0.04                 # mierny cogging, aby graf nebol idealne hladky (na doske asi 0.15 V)
+
+[sender]
+mode = "voltage_pi"
+rate_hz = 500
+max_rpm = 500
+ramp_rpm_s = 500
+min_rpm_warn = 0             # varovanie 'pod 250 rpm sa nemusi rozbehnut' plati len pre rezim library
+sample_hz = 2000
+sync_clock = true
+
+[speed_pi]
+kfc_v = 0.09                 # simulovany motor ma mrtve pasmo 0.09 V

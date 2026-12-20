@@ -87,6 +87,18 @@ class PeriodicLoop:
         self._sum = 0
         self.max_jitter_ns = 0
 
+    @property
+    def period_ns(self) -> int:
+        return self._period
+
+    def lag_us(self, t_real_ns: int) -> float:
+        """Oneskorenie skutocneho okamihu vzorky (CLOCK_REALTIME) za terminom k na mriezke [us].
+
+        Ma zmysel len so sync_clock; rozdiel tejto hodnoty medzi doskami pre to iste k je casovy
+        posun vzoriek (pri PTP hodinach).
+        """
+        return (t_real_ns - self.k * self._period) / 1e3
+
     def wait(self) -> int:
         """Pocka na dalsi termin, vrati cas v ns (monotonic)."""
         self._next += self._period

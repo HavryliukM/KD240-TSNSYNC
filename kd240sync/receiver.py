@@ -5,15 +5,16 @@ import socket
 import threading
 import time
 
-from . import cogging, protocol
+from . import cogging, protocol, telemetry
 from .angle import Unwrapper
 from . import safety
 from .config import Cfg
 from .controller import SpeedP, TorquePD
 from .timing import PeriodicLoop, SampleLog, sampling
 
-WAIT, RUN, FAULT = "WAIT", "RUN", "FAULT"
-STATE_CODE = {WAIT: 0, RUN: 1, FAULT: 2}
+WAIT, RUN, FAULT, OFF = "WAIT", "RUN", "FAULT", "OFF"
+# OFF: dashboard sledovanie vypol (prikaz 'disable'), motor je uvolneny a pakety sa ignoruju
+STATE_CODE = {WAIT: 0, RUN: 1, FAULT: 2, OFF: 3}
 # stlpce zaznamu vzoriek receivera (sample_log_path); off_* su posuny zo zarovnania pri prechode do RUN:
 # synchronizacna chyba = theta_deg - (off_local + direction * ratio * (theta sendera - off_remote))
 RX_SAMPLE_COLUMNS = [("k", "q"), ("t_ns", "q"), ("theta_deg", "d"), ("speed_rpm", "d"), ("u", "d"),
@@ -166,13 +167,42 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
 
     use_sample = bool(rc.sync_clock) and bool(rc.sample_age)
     max_age_s = timeout_ns / 1e9
+    tel = telemetry.TelemetrySender(rc.telemetry_addr, telemetry.SRC_RX) if rc.telemetry_addr else None
+    g = sign * ratio
+    sync = bool(rc.sync_clock)
+    last_tel_ns = 0
+
+    def tel_status():
+        tel.status({"src": "rx", "state": state, "fault": fault_reason, "g": g,
+                    "rx": rx.rx, "lost": rx.lost, "reordered": rx.reordered, "bad": rx.bad,
+                    "overruns": loop.overruns, "max_jitter_us": loop.max_jitter_ns / 1e3,
+                    "mode": str(rc.mode), "rate_hz": float(rc.rate_hz), "sample_hz": float(rc.sample_hz),
+                    "max_error_deg": max_err, "timeout_ms": float(rc.timeout_ms), "sync_clock": sync,
+                    "tel_errors": tel.errors})
+
+    def command(cmd):
+        """Prikaz z dashboardu. Ziadny prikaz sam motor neroztoci: RUN nastane len s cerstvymi paketmi."""
+        nonlocal state, fault_reason, out
+        if cmd == "reset" and state == FAULT:
+            state, fault_reason = WAIT, ""
+        elif cmd == "disable" and state != OFF:
+            motor.stop()
+            ctrl.reset()
+            out = 0.0
+            state = OFF
+        elif cmd == "enable" and state == OFF:
+            state = WAIT
+        else:
+            return
+        if not quiet:
+            print(f"[receiver] prikaz {cmd} -> {state}", flush=True)
 
     def control(now, t_ns, ms, local):
         """Jeden cyklus riadenia (rate_hz) s poslednym prijatym paketom."""
         nonlocal state, off_remote, off_local, out, ref, err_sq, err_n, err_max, fault_reason, last_print
         snap, lat_ms = rx.snapshot()
         rpm = guard.update(now / 1e9, ms.speed_rpm, local)
-        if state == FAULT:
+        if state in (FAULT, OFF):
             return
         fresh = False
         pkt = None
@@ -247,11 +277,24 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
                 control(now, t_ns, ms, local)
             if slog is not None:
                 slog.add(loop.k, t_ns, local, ms.speed_rpm, out, ref, off_remote, off_local, STATE_CODE[state])
+            if tel is not None:
+                tel.add(loop.k, local, ms.speed_rpm, out, loop.lag_us(t_ns) if sync else 0.0,
+                        off_local - g * off_remote, rx.last_lat_ms, STATE_CODE[state])
+                if t_ns - last_tel_ns >= telemetry.STATUS_PERIOD_S * 1e9:
+                    last_tel_ns = t_ns
+                    cmd = tel.poll_command()
+                    if cmd:
+                        command(cmd)
+                    tel_status()
     finally:
         try:
             motor.stop()
         finally:
             motor.close()
+            if tel is not None:
+                tel.flush()
+                tel_status()
+                tel.close()
         if rc.log_path and log:
             with open(rc.log_path, "w", newline="") as f:
                 w = csv.writer(f)

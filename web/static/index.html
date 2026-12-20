@@ -1,458 +1,203 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="sk">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>KD240 TSN Sync — Riadiaci a monitorovací dashboard</title>
-  <meta name="description" content="Riadenie a real-time monitorovanie synchronizácie motorov cez TSN na AMD Kria KD240">
-  <link rel="stylesheet" href="style.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KD240 TSN Sync · pohon a osciloskop</title>
+  <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-  <div class="app-container">
-    <!-- Top Header -->
-    <header class="top-header">
-      <div class="logo-group">
-        <div class="logo-icon">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="3"></circle>
-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
-          </svg>
-        </div>
-        <div>
-          <h1>KD240 TSN SYNC</h1>
-          <span class="subtitle">Distribuované riadenie motorov cez TSN • AMD Kria KD240</span>
-        </div>
+  <header class="topbar">
+    <div class="brand">
+      <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+        <rect x="1" y="1" width="26" height="26" rx="7" fill="none" stroke="currentColor" stroke-opacity=".35"/>
+        <path d="M5 17 C8 17 8 9 11 9 S14 17 17 17 S20 9 23 9" fill="none" class="logo-m1" stroke-width="2" stroke-linecap="round"/>
+        <path d="M5 19 C8 19 8 11 11 11 S14 19 17 19 S20 11 23 11" fill="none" class="logo-m2" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+      <div>
+        <div class="title">KD240 TSN Sync</div>
+        <div class="subtitle">Synchronizácia dvoch pohonov cez TSN</div>
       </div>
-      
-      <div class="header-badges">
-        <div class="badge mode-badge" id="badge-mode">REŽIM: DEMO</div>
-        <div class="badge status-badge" id="badge-status">
-          <span class="status-dot"></span>
-          <span id="status-text">INITIALIZING</span>
-        </div>
-      </div>
-    </header>
-
-    <!-- Alert / Fault Banner -->
-    <div class="alert-banner" id="fault-banner" style="display: none;">
-      <span class="alert-icon">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"></path>
-          <line x1="12" y1="9" x2="12" y2="13"></line>
-          <line x1="12" y1="17" x2="12.01" y2="17"></line>
-        </svg>
-      </span>
-      <span id="fault-text">Chyba riadenia</span>
-      <button class="btn btn-sm btn-clear" id="btn-banner-clear">Vymazať poruchu</button>
+      <span class="mode-chip" id="modeChip">…</span>
     </div>
 
-    <!-- Main Grid Layout -->
-    <main class="dashboard-grid">
-      
-      <!-- Card: Motor 1 (Master) -->
-      <section class="card motor-card" id="card-motor1">
-        <div class="card-header">
-          <span class="node-tag master-tag">DOSKA 1 • MASTER</span>
-          <h2>Motor 1 (Sender)</h2>
+    <div class="statusbar" aria-live="polite">
+      <span class="pill" id="pillConn"></span>
+      <span class="pill" id="pillTx"></span>
+      <span class="pill" id="pillRx"></span>
+      <span class="metric"><span class="k">Stratené pakety</span><span class="v" id="hdrLoss">–</span></span>
+      <span class="metric"><span class="k">Latencia p50</span><span class="v" id="hdrLat">–</span></span>
+      <span class="metric opt"><span class="k">Posun vzoriek RMS</span><span class="v" id="hdrSkew">–</span></span>
+    </div>
+
+    <div class="top-actions">
+      <button class="icon-btn" id="themeBtn" type="button" aria-label="Prepnúť svetlú a tmavú tému" title="Téma">
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.5a6.5 6.5 0 0 1 0 13z" fill="currentColor"/></svg>
+      </button>
+      <button class="estop" id="estopBtn" type="button" title="Okamžite vypne pohon dosky 1 a uvoľní motor dosky 2 (Esc)">
+        STOP <kbd>Esc</kbd>
+      </button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ovladanie -->
+    <aside class="side left">
+      <section class="card" aria-labelledby="driveTitle">
+        <header>
+          <h2 id="driveTitle">Pohon <span class="sub">· doska 1</span></h2>
+          <span class="badge" id="txBadge"></span>
+        </header>
+        <button class="btn primary block" id="enableBtn" type="button">Zapnúť pohon</button>
+        <div class="fault-box" id="txFault" hidden></div>
+
+        <div class="field-label"><label for="spInput">Žiadaná rýchlosť</label><span class="pending" id="spPending" hidden>neodoslané</span></div>
+        <div class="setpoint">
+          <div class="input-wrap">
+            <input id="spInput" type="number" inputmode="numeric" step="10" value="0" aria-describedby="spHelp">
+            <span class="unit">ot/min</span>
+          </div>
+          <button class="btn primary" id="spApply" type="button">Použiť</button>
         </div>
-        <div class="metric-row">
-          <div class="metric-block">
-            <span class="metric-label">ŽIADANÁ RÝCHLOSŤ</span>
-            <div class="metric-value highlight-cyan"><span id="m1-rpm-set">0</span> <small>RPM</small></div>
-          </div>
-          <div class="metric-block">
-            <span class="metric-label">SKUTOČNÉ OTÁČKY</span>
-            <div class="metric-value"><span id="m1-speed">0.0</span> <small>RPM</small></div>
-          </div>
+        <input type="range" id="spSlider" min="-500" max="500" step="10" value="0" aria-label="Žiadaná rýchlosť posuvníkom">
+        <div class="range-scale"><span id="rangeMin">−500</span><span>0</span><span id="rangeMax">500</span></div>
+        <div class="presets" id="presets" role="group" aria-label="Rýchle hodnoty (použijú sa hneď)">
+          <button class="btn" type="button" data-rpm="-200">−200</button>
+          <button class="btn" type="button" data-rpm="-100">−100</button>
+          <button class="btn" type="button" data-rpm="100">100</button>
+          <button class="btn" type="button" data-rpm="200">200</button>
+          <button class="btn" type="button" data-rpm="300">300</button>
+          <button class="btn" type="button" data-rpm="400">400</button>
+          <button class="btn zero" type="button" data-rpm="0">0 · zastaviť rampou</button>
         </div>
-        <div class="metric-row secondary">
-          <div class="metric-block">
-            <span class="metric-label">UHOL HRIADEĽA (0° - 360°)</span>
-            <div class="metric-value deg-val highlight-cyan"><span id="m1-theta">0.0</span>°</div>
-            <div class="turn-subtext"><span id="m1-turns">0.0</span> ot. (kumul. <span id="m1-theta-total">0</span>°)</div>
-          </div>
-          <div class="metric-block">
-            <span class="metric-label">RIADENIE</span>
-            <div class="status-indicator-mini" id="m1-ctrl-mode">Rýchlostné (FOC)</div>
-          </div>
-        </div>
+        <p class="help" id="spHelp">Enter alebo Použiť odošle hodnotu. Rýchle hodnoty sa použijú hneď.</p>
+        <dl class="facts">
+          <dt>Aktívna žiadaná</dt><dd id="fSet">–</dd>
+          <dt>Rampa</dt><dd id="fRamp">–</dd>
+          <dt>Regulátor</dt><dd id="fTxCtrl">–</dd>
+        </dl>
       </section>
 
-      <!-- Card: Synchronizácia & Odchýlka -->
-      <section class="card sync-card" id="card-sync">
-        <div class="card-header">
-          <span class="node-tag sync-tag">TSN KOORDINÁCIA</span>
-          <h2>Regulačná odchýlka</h2>
+      <section class="card" aria-labelledby="followTitle">
+        <header>
+          <h2 id="followTitle">Sledovanie <span class="sub">· doska 2</span></h2>
+          <span class="badge" id="rxBadge"></span>
+        </header>
+        <div class="fault-box" id="rxFault" hidden></div>
+        <div class="btn-row">
+          <button class="btn" id="rxToggle" type="button">Uvoľniť motor 2</button>
+          <button class="btn" id="rxReset" type="button">Reset poruchy</button>
         </div>
-        
-        <div class="error-display">
-          <div class="error-value" id="sync-error">0.00°</div>
-          <div class="error-subtext">Chyba sledovania polohy (Motor 1 vs Motor 2)</div>
-        </div>
-
-        <!-- Bi-directional Center-zero Meter -->
-        <div class="deviation-meter-wrapper">
-          <div class="meter-track-container">
-            <div class="meter-track">
-              <!-- Tolerance band (+/- 2 deg around 0) -->
-              <div class="meter-tolerance-zone" title="Tolerančné pásmo ±2.0°"></div>
-              <!-- Center Zero Reference Tick -->
-              <div class="meter-center-tick"></div>
-              <!-- Dynamic Fill Bar expanding from center -->
-              <div class="meter-fill-bar" id="meter-fill-bar"></div>
-              <!-- Needle Pointer -->
-              <div class="meter-needle" id="meter-needle" style="left: 50%;">
-                <div class="needle-head"></div>
-              </div>
-            </div>
-          </div>
-          <div class="meter-scale">
-            <span>-15°</span>
-            <span>-10°</span>
-            <span>-5°</span>
-            <span class="scale-zero">0°</span>
-            <span>+5°</span>
-            <span>+10°</span>
-            <span>+15°</span>
-          </div>
-          <div class="meter-badge-row">
-            <span class="meter-badge" id="meter-badge">SYNCHRONIZOVANÉ (±2.0°)</span>
-          </div>
-        </div>
-
-        <div class="sync-stats-mini">
-          <div>Pakety: <strong id="sync-seq">0</strong></div>
-          <div>Prenos: <strong id="sync-lat">0.0</strong> ms (<span id="sync-lat-us">0</span> µs)</div>
-          <div>Jitter: <strong id="sync-jitter">±0.0</strong> µs</div>
-        </div>
+        <dl class="facts">
+          <dt>Regulátor</dt><dd id="fRxCtrl">–</dd>
+          <dt>Limit chyby</dt><dd id="fRxLimit">–</dd>
+        </dl>
       </section>
 
-      <!-- Card: Motor 2 (Slave) -->
-      <section class="card motor-card" id="card-motor2">
-        <div class="card-header">
-          <span class="node-tag slave-tag">DOSKA 2 • SLAVE</span>
-          <h2>Motor 2 (Receiver)</h2>
+      <section class="card events" aria-labelledby="evTitle">
+        <header><h2 id="evTitle">Udalosti</h2></header>
+        <ol id="eventList" aria-live="polite"></ol>
+      </section>
+    </aside>
+
+    <!-- osciloskop -->
+    <section class="scope" aria-label="Osciloskop">
+      <div class="scope-toolbar">
+        <div class="seg" role="group" aria-label="Beh záznamu">
+          <button type="button" data-run="live" aria-pressed="true">
+            <svg width="8" height="8" aria-hidden="true"><circle cx="4" cy="4" r="4" fill="currentColor"/></svg>Živý
+          </button>
+          <button type="button" data-run="hold" aria-pressed="false">
+            <svg width="8" height="9" aria-hidden="true"><rect width="3" height="9" fill="currentColor"/><rect x="5" width="3" height="9" fill="currentColor"/></svg>Pozastaviť
+          </button>
         </div>
-        <div class="metric-row">
-          <div class="metric-block">
-            <span class="metric-label">REGULAČNÝ PRÚD</span>
-            <div class="metric-value highlight-emerald"><span id="m2-torque">0.000</span> <small>A</small></div>
-          </div>
-          <div class="metric-block">
-            <span class="metric-label">SKUTOČNÉ OTÁČKY</span>
-            <div class="metric-value"><span id="m2-speed">0.0</span> <small>RPM</small></div>
-          </div>
+        <div class="seg" role="group" aria-label="Časová základňa" id="spanSeg" title="Časová základňa (šírka okna)">
+          <button type="button" data-span="2" aria-pressed="false">2 s</button>
+          <button type="button" data-span="5" aria-pressed="false">5 s</button>
+          <button type="button" data-span="10" aria-pressed="true">10 s</button>
+          <button type="button" data-span="20" aria-pressed="false">20 s</button>
         </div>
-        <div class="metric-row secondary">
-          <div class="metric-block">
-            <span class="metric-label">SLEDOVANÝ UHOL (0° - 360°)</span>
-            <div class="metric-value deg-val highlight-emerald"><span id="m2-theta">0.0</span>°</div>
-            <div class="turn-subtext"><span id="m2-turns">0.0</span> ot. (kumul. <span id="m2-theta-total">0</span>°)</div>
+        <label class="check" title="Pri najbližšej zmene žiadanej rýchlosti zachytí priebeh v plnom rozlíšení a zastaví obraz">
+          <input type="checkbox" id="trigChk"> Zachytiť pri zmene
+        </label>
+        <span class="scope-info" id="scopeInfo">–</span>
+        <button class="btn toolbar-btn" id="captureBtn" type="button" title="Načíta posledné okno v plnom rozlíšení 2 kHz">Zachytiť 2 kHz</button>
+        <button class="btn toolbar-btn" id="csvBtn" type="button" title="Uloží zobrazené okno do CSV">Export CSV</button>
+      </div>
+
+      <div class="panes" id="panes">
+        <div class="pane" data-pane="speed">
+          <div class="pane-head">
+            <h3>Otáčky <span class="unit">ot/min</span></h3>
+            <ul class="legend">
+              <li><button type="button" data-series="wref" aria-pressed="true"><i class="key ref"></i>Žiadaná</button></li>
+              <li><button type="button" data-series="w1" aria-pressed="true"><i class="key m1"></i>Motor 1</button></li>
+              <li><button type="button" data-series="w2" aria-pressed="true"><i class="key m2"></i>Motor 2</button></li>
+            </ul>
           </div>
-          <div class="metric-block">
-            <span class="metric-label">REGULÁTOR</span>
-            <div class="status-indicator-mini">Polohový TorquePD (200 Hz)</div>
-          </div>
+          <canvas aria-label="Graf otáčok"></canvas>
         </div>
+        <div class="pane" data-pane="err">
+          <div class="pane-head">
+            <h3>Synchronizačná chyba θ₂ − θ₁ <span class="unit">°</span></h3>
+            <span class="pane-note">vzorky s rovnakým časom PTP</span>
+          </div>
+          <canvas aria-label="Graf synchronizačnej chyby"></canvas>
+        </div>
+        <div class="pane" data-pane="volt">
+          <div class="pane-head">
+            <h3>Napätie Vq <span class="unit">V</span></h3>
+            <ul class="legend">
+              <li><button type="button" data-series="u1" aria-pressed="true"><i class="key m1"></i>Motor 1</button></li>
+              <li><button type="button" data-series="u2" aria-pressed="true"><i class="key m2"></i>Motor 2</button></li>
+            </ul>
+          </div>
+          <canvas aria-label="Graf napätia"></canvas>
+        </div>
+        <div class="pane" data-pane="skew">
+          <div class="pane-head">
+            <h3>Časový posun vzoriek doska 2 − doska 1 <span class="unit">µs</span></h3>
+          </div>
+          <canvas aria-label="Graf časového posunu vzoriek"></canvas>
+        </div>
+        <div class="tooltip" id="tooltip" hidden></div>
+        <div class="empty-state" id="emptyState" hidden><div><strong>Zatiaľ žiadne dáta</strong><span id="emptyText">Čakám na telemetriu z dosiek.</span></div></div>
+      </div>
+    </section>
+
+    <!-- merania -->
+    <aside class="side right">
+      <section class="card" aria-labelledby="measTitle">
+        <header><h2 id="measTitle">Merania</h2><span class="win" id="measWin">–</span></header>
+        <div class="hero">
+          <span class="label">Synchronizačná chyba RMS</span>
+          <span class="value" id="heroErr">–</span>
+          <span class="sub" id="heroErrSub">Doska 2 nesleduje</span>
+        </div>
+        <table class="meas" aria-label="Hodnoty kanálov v zobrazenom okne">
+          <thead><tr><th scope="col">Kanál</th><th scope="col">Posl.</th><th scope="col">Priemer</th><th scope="col">Min</th><th scope="col">Max</th></tr></thead>
+          <tbody id="measBody"></tbody>
+        </table>
       </section>
 
-      <!-- Chart Panel -->
-      <section class="card chart-card full-width">
-        <div class="card-header chart-header">
-          <div>
-            <h2>Živý priebeh synchronizácie (otáčky & odchýlka)</h2>
-            <span class="card-desc">Otáčky oboch motorov a odchýlka polohy v reálnom čase, osi sa prispôsobujú rozsahu hodnôt</span>
-          </div>
-          <div class="chart-legend">
-            <button type="button" class="legend-toggle active" id="toggle-m1" title="Kliknutím skryť/zobraziť krivku">
-              <span class="dot legend-m1"></span> Motor 1 (Master): <strong id="legend-m1-val">0.0 rpm</strong>
-            </button>
-            <button type="button" class="legend-toggle active" id="toggle-m2" title="Kliknutím skryť/zobraziť krivku">
-              <span class="dot legend-m2"></span> Motor 2 (Slave): <strong id="legend-m2-val">0.0 rpm</strong>
-            </button>
-            <button type="button" class="legend-toggle active" id="toggle-err" title="Kliknutím skryť/zobraziť krivku">
-              <span class="dot legend-err"></span> Odchýlka: <strong id="legend-err-val">0.00°</strong>
-            </button>
-          </div>
-        </div>
-        <div class="chart-container" id="chart-container">
-          <canvas id="liveChart"></canvas>
-        </div>
+      <section class="card" aria-labelledby="netTitle">
+        <header><h2 id="netTitle">Sieť TSN a čas</h2></header>
+        <dl class="facts net">
+          <dt>Latencia p50 / p99</dt><dd id="nLat">–</dd>
+          <dt>Latencia max</dt><dd id="nLatMax">–</dd>
+          <dt>Posun vzoriek RMS / max</dt><dd id="nSkew">–</dd>
+          <div class="sep"></div>
+          <dt>Prijaté pakety</dt><dd id="nRx">–</dd>
+          <dt>Stratené / mimo poradia</dt><dd id="nLost">–</dd>
+          <div class="sep"></div>
+          <dt>Vynechané cykly 1 / 2</dt><dd id="nOverruns">–</dd>
+          <dt>Vzorkovanie / riadenie</dt><dd id="nRates">–</dd>
+        </dl>
       </section>
+    </aside>
+  </main>
 
-      <!-- Telemetry & Timing Log Panel -->
-      <section class="card telemetry-card full-width">
-        <div class="card-header telemetry-header">
-          <div>
-            <div class="header-with-tag">
-              <span class="node-tag sync-tag">IEEE 802.1Qbv • 200 Hz</span>
-              <h2>TSN Komunikačná telemetria & Časový záznam paketov</h2>
-            </div>
-            <span class="card-desc">Detailné meranie času odoslania (Tx) a prečítania (Rx) paketov cez sieť v reálnom čase</span>
-          </div>
-          <div class="telemetry-actions">
-            <button class="btn btn-sm btn-secondary" id="btn-toggle-log">
-              <span id="log-toggle-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="6" y="4" width="4" height="16"></rect>
-                  <rect x="14" y="4" width="4" height="16"></rect>
-                </svg>
-              </span>
-              <span id="log-toggle-text">Pozastaviť log</span>
-            </button>
-            <a href="/api/export_csv" class="btn btn-sm btn-primary" id="btn-export-csv" download="tsn_timing_log.csv">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                <polyline points="7 10 12 15 17 10"></polyline>
-                <line x1="12" y1="15" x2="12" y2="3"></line>
-              </svg>
-              <span>Stiahnuť CSV log</span>
-            </a>
-          </div>
-        </div>
-
-        <!-- Timing KPI Row -->
-        <div class="timing-kpi-row">
-          <div class="kpi-mini-card">
-            <span class="kpi-label">DOBA PRENOSU (TX → RX)</span>
-            <div class="kpi-val"><span id="tele-lat-us">0.0</span> <small>µs</small></div>
-            <span class="kpi-sub"><span id="tele-lat-ms">0.000</span> ms</span>
-          </div>
-          <div class="kpi-mini-card">
-            <span class="kpi-label">VARIÁCIA ONESKORENIA (JITTER)</span>
-            <div class="kpi-val highlight-amber"><span id="tele-jitter-us">±0.0</span> <small>µs</small></div>
-            <span class="kpi-sub">Rozptyl za posl. 100 paketov</span>
-          </div>
-          <div class="kpi-mini-card">
-            <span class="kpi-label">FREKVENCIA SLUČKY</span>
-            <div class="kpi-val highlight-emerald">200.0 <small>Hz</small></div>
-            <span class="kpi-sub">Periódový čas: 5.00 ms</span>
-          </div>
-          <div class="kpi-mini-card">
-            <span class="kpi-label">TSN PRIORITA & QOS</span>
-            <div class="kpi-val highlight-cyan">PCP 4</div>
-            <span class="kpi-sub">VLAN 20 • Plánovač IEEE 802.1Qbv</span>
-          </div>
-        </div>
-
-        <!-- Packet Timing Live Table -->
-        <div class="table-container">
-          <table class="telemetry-table">
-            <thead>
-              <tr>
-                <th># SEQ</th>
-                <th>Čas odoslania (Tx)</th>
-                <th>Čas prijatia (Rx)</th>
-                <th>Doba prenosu (Tx → Rx)</th>
-                <th>Uhol M1 (Master)</th>
-                <th>Uhol M2 (Slave)</th>
-                <th>Odchýlka</th>
-                <th>Otáčky (RPM)</th>
-                <th>Stav</th>
-              </tr>
-            </thead>
-            <tbody id="packet-log-tbody">
-              <tr>
-                <td colspan="9" class="table-empty">Čakám na prvé pakety...</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- Control Panel -->
-      <section class="card control-card full-width">
-        <div class="card-header">
-          <h2>Ovládacie centrum</h2>
-          <span class="card-desc">Priame nastavenie otáčok, predvoľby a bezpečnostné funkcie</span>
-        </div>
-
-        <div class="control-grid">
-          <!-- Slider & Input -->
-          <div class="control-box">
-            <label for="speed-slider">Žiadané otáčky pre Motor 1:</label>
-            <div class="slider-group">
-              <input type="range" id="speed-slider" min="-2000" max="2000" step="50" value="0">
-              <div class="input-with-unit">
-                <input type="number" id="speed-input" value="0" min="-2000" max="2000" step="50">
-                <span>RPM</span>
-              </div>
-              <button class="btn btn-primary" id="btn-apply-speed">Nastaviť</button>
-            </div>
-            
-            <!-- Quick Presets -->
-            <div class="preset-buttons">
-              <button class="btn btn-preset" data-rpm="-500">-500 RPM</button>
-              <button class="btn btn-preset" data-rpm="-300">-300 RPM</button>
-              <button class="btn btn-preset" data-rpm="0">0 RPM</button>
-              <button class="btn btn-preset" data-rpm="300">+300 RPM</button>
-              <button class="btn btn-preset" data-rpm="500">+500 RPM</button>
-              <button class="btn btn-preset" data-rpm="1000">+1000 RPM</button>
-            </div>
-          </div>
-
-          <!-- Action Buttons -->
-          <div class="control-actions">
-            <button class="btn btn-danger btn-lg" id="btn-estop">
-              <span class="btn-icon">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                  <circle cx="12" cy="12" r="10"></circle>
-                  <rect x="9" y="9" width="6" height="6"></rect>
-                </svg>
-              </span>
-              <span>ZASTAVIŤ POHONY (OFF)</span>
-            </button>
-            <button class="btn btn-secondary" id="btn-clear-fault">
-              <span class="btn-icon">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
-                  <path d="M3 3v5h5"></path>
-                </svg>
-              </span>
-              <span>Vymazať poruchy (Fault Reset)</span>
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <!-- Real-time Controller Tuning Panel -->
-      <section class="card tuning-card full-width" id="card-tuning">
-        <div class="card-header tuning-header">
-          <div>
-            <div class="header-with-tag">
-              <span class="node-tag sync-tag">TSN CLOSED-LOOP</span>
-              <h2>Ladenie polohového regulátora v reálnom čase (Real-time Tuning)</h2>
-            </div>
-            <span class="card-desc">Interaktívne doladenie zosilnenia Kp, tlmenia Kd, integrácie Ki a dynamiky bez nutnosti reštartu servera</span>
-          </div>
-          <div class="tuning-status-wrap">
-            <span class="status-indicator-mini" id="tuning-status-badge">Aktívny model: Simulácia (200 Hz)</span>
-          </div>
-        </div>
-
-        <div class="tuning-grid">
-          <!-- Kp -->
-          <div class="tuning-item">
-            <div class="tuning-label-row">
-              <label for="tune-kp">Kp – Polohové zosilnenie</label>
-              <span class="tuning-hint">Moment [A] na 1° chyby</span>
-            </div>
-            <div class="tuning-input-row">
-              <input type="range" id="tune-kp-slider" min="0.002" max="0.060" step="0.001" value="0.022">
-              <div class="input-with-unit mini">
-                <input type="number" id="tune-kp" value="0.022" min="0.001" max="0.2" step="0.001">
-                <span>A/°</span>
-              </div>
-            </div>
-          </div>
-
-          <!-- Kd -->
-          <div class="tuning-item">
-            <div class="tuning-label-row">
-              <label for="tune-kd">Kd – Derivačné tlmenie</label>
-              <span class="tuning-hint">Tlmenie rýchlostnej odchýlky</span>
-            </div>
-            <div class="tuning-input-row">
-              <input type="range" id="tune-kd-slider" min="0.0001" max="0.0020" step="0.00005" value="0.00045">
-              <div class="input-with-unit mini">
-                <input type="number" id="tune-kd" value="0.00045" min="0.0000" max="0.0100" step="0.0001">
-                <span>A/(°/s)</span>
-              </div>
-            </div>
-          </div>
-
-          <!-- Ki -->
-          <div class="tuning-item">
-            <div class="tuning-label-row">
-              <label for="tune-ki">Ki – Integračná zložka</label>
-              <span class="tuning-hint">Eliminácia statickej odchýlky</span>
-            </div>
-            <div class="tuning-input-row">
-              <input type="range" id="tune-ki-slider" min="0.0000" max="0.0500" step="0.001" value="0.02">
-              <div class="input-with-unit mini">
-                <input type="number" id="tune-ki" value="0.02" min="0.0000" max="0.0500" step="0.0001">
-                <span>A/(°·s)</span>
-              </div>
-            </div>
-          </div>
-
-          <!-- Torque limit -->
-          <div class="tuning-item">
-            <div class="tuning-label-row">
-              <label for="tune-limit">Imax – Max. momentový prúd</label>
-              <span class="tuning-hint">Prúdový strop regulátora</span>
-            </div>
-            <div class="tuning-input-row">
-              <input type="range" id="tune-limit-slider" min="0.1" max="3.0" step="0.1" value="1.5">
-              <div class="input-with-unit mini">
-                <input type="number" id="tune-limit" value="1.5" min="0.05" max="2.5" step="0.05">
-                <span>A</span>
-              </div>
-            </div>
-          </div>
-
-          <!-- Slew rate -->
-          <div class="tuning-item">
-            <div class="tuning-label-row">
-              <label for="tune-slew">Slew Rate – Strmosť nábehu</label>
-              <span class="tuning-hint">Max zmena prúdu za sekundu</span>
-            </div>
-            <div class="tuning-input-row">
-              <input type="range" id="tune-slew-slider" min="10" max="1500" step="10" value="500">
-              <div class="input-with-unit mini">
-                <input type="number" id="tune-slew" value="500" min="5" max="5000" step="10">
-                <span>A/s</span>
-              </div>
-            </div>
-          </div>
-
-          <!-- Max Error -->
-          <div class="tuning-item">
-            <div class="tuning-label-row">
-              <label for="tune-maxerr">emax – Limit poruchy (FAULT)</label>
-              <span class="tuning-hint">Bezpečnostné vypnutie pohonu</span>
-            </div>
-            <div class="tuning-input-row">
-              <input type="range" id="tune-maxerr-slider" min="10" max="180" step="5" value="60">
-              <div class="input-with-unit mini">
-                <input type="number" id="tune-maxerr" value="60" min="5" max="360" step="1">
-                <span>°</span>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Presets & Actions Row -->
-        <div class="tuning-footer">
-          <div class="tuning-presets">
-            <span class="presets-label">Predvoľby:</span>
-            <button class="btn btn-preset" id="preset-sim-tune">Simulácia (Dynamická)</button>
-            <button class="btn btn-preset" id="preset-hw-tune">KD240 Hardware (Bezpečný štart)</button>
-            <button class="btn btn-preset" id="preset-strict-tune">Vysoká presnosť TSN</button>
-          </div>
-          <div class="tuning-actions">
-            <button class="btn btn-secondary" id="btn-reset-tuning">Obnoviť predvolené</button>
-            <button class="btn btn-primary" id="btn-apply-tuning">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
-                <polyline points="17 21 17 13 7 13 7 21"></polyline>
-                <polyline points="7 3 7 8 15 8"></polyline>
-              </svg>
-              <span>Aplikovať do regulátora</span>
-            </button>
-          </div>
-        </div>
-      </section>
-
-    </main>
-
-    <!-- Footer -->
-    <footer class="app-footer">
-      <span>Projekt diplomovej práce: Synchronizácia motorov cez TSN • AMD Kria KD240</span>
-      <span>IEEE 802.1Qbv • IEEE 802.1AS PTP • 200 Hz UDP Slučka</span>
-    </footer>
-  </div>
-
-  <script src="app.js"></script>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <script src="/static/app.js"></script>
 </body>
 </html>

@@ -1,0 +1,35 @@
+# DEMO dashboardu na PC (web/server.py --mode demo): ako board2.toml, ale simulovany motor na localhost.
+[network]
+bind_ip = "127.0.0.1"
+peer_ip = "127.0.0.1"
+port = 5005
+
+[motor]
+backend = "sim"
+[motor.sim]
+cog_v = 0.04
+
+[safety]
+ka_rad_s2_per_a = 1177
+overrun_factor = 500         # Windows nie je RT system: vypadky slucky 50 az 100 ms by v deme hlasili poruchu
+
+[receiver]
+rate_hz = 500
+timeout_ms = 50
+max_error_deg = 60
+sample_hz = 2000
+sync_clock = true
+control_phase_ms = 1.0
+mode = "voltage_pd"
+log_path = ""
+
+[receiver.voltage_pd]
+kp_v_per_deg = 0.028
+kd_v_per_dps = 0.0010
+ki_v_per_deg_s = 0.05
+kff_v_per_dps = 0.00037
+i_limit_v = 0.3
+voltage_limit_v = 1.0
+slew_v_s = 100
+kfc_v = 0.09
+kaff_v_per_dps2 = 2.2e-5

@@ -1,932 +1,701 @@
 #!/usr/bin/env python3
-"""Web Dashboard Server pre KD240 TSN Synchronizaciu.
+"""Webovy dashboard: ovladanie pohonu a zivy osciloskop synchronizacie dvoch dosiek.
 
-Poskytuje moderny webovy dashboard na monitorovanie a riadenie synchronizacie
-dvoch motorov cez TSN alebo samostatne testovanie pohonov.
+Dashboard nema vlastne riadiace slucky. Spusta ten isty sender ako prikazovy riadok
+(python3 -m kd240sync sender, podproces s prikazmi na stdin a watchdogom) a zobrazuje telemetriu,
+ktoru sender aj receiver posielaju po UDP (kd240sync/telemetry.py).
 
-Funguje bez akychkolvek externych kniznic (len cisty Python standard library).
+Rezimy:
+  board  na doske 1: sender so skutocnym motorom (--rt); receiver bezi na doske 2 zvlast
+         (scripts/run_dashboard_receiver.sh) a posiela telemetriu na dosku 1
+  demo   na PC: sender aj receiver so simulovanymi motormi na localhost
 
 Pouzitie:
-  # 1. Spustenie na PC v simulacii (synchronizacia 2 motorov cez localhost):
-  python3 -m web.server --mode demo --port 8080
+  python -m web.server --mode demo                                   # PC, http://127.0.0.1:8080
+  sudo ... python3 -m web.server --mode board --host 100.x.y.z       # scripts/run_dashboard.sh
 
-  # 2. Spustenie na Doske 1 (Sender / Master s realnym motorom):
-  sudo python3 -m web.server --mode sender --backend foc_lib --port 8080
-
-  # 3. Spustenie na Doske 2 (Receiver / Slave s realnym motorom):
-  sudo python3 -m web.server --mode receiver --backend foc_lib --port 8080
-
-  # 4. Spustenie na jednej doske len na priame testovanie motora:
-  sudo python3 -m web.server --mode single --backend foc_lib --port 8080
+Bezpecnost: pristup chrani nahodny token (subor --token-file, prava 600). Adresa s tokenom
+sa vypise pri starte; prehliadac ho vymeni za cookie HttpOnly, SameSite=Strict. POST musi mat
+JSON a Origin zhodny s Host. Bez TLS: pouzivaj len v dovery hodnej sieti (Tailscale je sifrovany)
+alebo cez SSH tunel. Server na doske bezi ako root (kniznica motora a SCHED_FIFO pre sender).
 """
 import argparse
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import collections
-import copy
-import datetime
+import hmac
 import json
-import logging
 import math
 import os
-import queue
-import random
+import secrets
+import shutil
+import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
-# Zabezpecenie importov z korenoveho adresara
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from kd240sync import angle, config, controller, motor as motor_mod, net, protocol, receiver, safety, timing
+from kd240sync import config, telemetry  # noqa: E402
+from web.hub import COLUMNS, STATE_NAMES, Hub  # noqa: E402
 
-MAX_TORQUE_A = 2.5
-TUNE_LIMITS = {
-    "kp": (0.0, 1.0),
-    "kd": (0.0, 0.1),
-    "ki": (0.0, 0.1),
-    "torque_limit_a": (0.0, MAX_TORQUE_A),
-    "slew_a_s": (0.0, 5000.0),
-    "max_error_deg": (1.0, 3600.0),
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+STATIC_FILES = {"app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8",
+                "index.html": "text/html; charset=utf-8"}
+COOKIE = "kd240_auth"
+TICK_S = 0.05
+TEL_TIMEOUT_S = 1.5
+MAX_BODY = 1024
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+                               "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
 }
-STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
-log = logging.getLogger("web_server")
 
 
-RampLimiter = controller.RampLimiter
+def now_str():
+    return time.strftime("%H:%M:%S")
 
 
-def _finite(value, name):
-    """Prevedie na konecne float, inak ValueError (None, text, NaN, inf)."""
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{name} musi byt cislo") from None
-    if not math.isfinite(v):
-        raise ValueError(f"{name} musi byt konecne cislo")
-    return v
+class Events:
+    """Zaznam udalosti pre prehliadac (najnovsie posledne)."""
 
-
-class SystemManager:
-    """Spravuje beh synchronizacie a poskytuje telemetriu pre webove rozhranie."""
-
-    def __init__(self, mode="demo", backend="sim", cfg_path=None):
-        self.mode = mode
-        self.backend = backend
-        self.cfg_path = cfg_path
-        self.running = False
-        self.stop_event = threading.Event()
-        self.worker_thread = None
-        self.commands = queue.SimpleQueue()
+    def __init__(self, maxlen=300):
         self.lock = threading.Lock()
-        base_cfg = config.load(cfg_path)
-        self.max_rpm = float(base_cfg.sender.max_rpm)
-        self.max_torque_a = float(base_cfg.receiver.torque_pd.torque_limit_a)
-        self.dt = 1.0 / float(base_cfg.receiver.rate_hz)
-        self.safety_cfg = base_cfg.safety
-        self.speed_p = base_cfg.receiver.mode == "speed_p"
+        self.items = collections.deque(maxlen=maxlen)
+        self.next_id = 1
 
-        # Telemetria casovania paketov (Tx -> Rx)
-        self.recent_packets = collections.deque(maxlen=25)
-        self.latencies_us = collections.deque(maxlen=100)
-        self.csv_history = collections.deque(maxlen=2000)
-        self._last_logged_seq = -1
-        self.jitter_us = 0.0
-        self._prev_lat_us = None
+    def add(self, level, text):
+        with self.lock:
+            self.items.append({"id": self.next_id, "t": now_str(), "level": level, "text": str(text)[:300]})
+            self.next_id += 1
+        print(f"[{level}] {text}", flush=True)
 
-        # Telemetricky stav
-        self.status = {
-            "mode": self.mode,
-            "backend": self.backend,
-            "state": "IDLE",
-            "active": False,
-            "motor1": {
-                "rpm_set": 0.0,
-                "speed_rpm": 0.0,
-                "theta_deg": 0.0,
-                "theta_mod": 0.0,
-                "turns": 0.0,
-            },
-            "motor2": {
-                "speed_rpm": 0.0,
-                "theta_deg": 0.0,
-                "theta_mod": 0.0,
-                "turns": 0.0,
-                "output_a": 0.0,
-            },
-            "sync": {
-                "error_deg": 0.0,
-                "ref_deg": 0.0,
-                "local_deg": 0.0,
-                "lat_ms": 0.0,
-                "lat_us": 0.0,
-                "avg_lat_us": 0.0,
-                "jitter_us": 0.0,
-                "lost_pkts": 0,
-                "seq": 0,
-                "rate_hz": 200,
-            },
-            "recent_packets": [],
-            "tuning": {
-                "kp": 0.022,
-                "kd": 0.00045,
-                "ki": 0.02,
-                "torque_limit_a": 1.5,
-                "slew_a_s": 500.0,
-                "max_error_deg": 60.0,
-            },
-            "fault": "",
-            "tuning_warn": [],
-            "ts": time.time(),
-        }
+    def since(self, last_id):
+        with self.lock:
+            return [e for e in self.items if e["id"] > last_id]
+
+
+class ManagedProc:
+    """Podproces kd240sync (sender alebo receiver v deme) s prikazmi na stdin a citanim vystupu."""
+
+    def __init__(self, name, cmd, events, ping_s=0.0, on_line=None):
+        self.name, self.cmd, self.events = name, cmd, events
+        self.ping_s = ping_s
+        self.on_line = on_line
+        self.lock = threading.Lock()
+        self.proc = None
+        self.stopping = False
+        self.last_lines = collections.deque(maxlen=12)
+
+    def alive(self):
+        p = self.proc
+        return p is not None and p.poll() is None
 
     def start(self):
-        if self.running:
-            return
-        self.running = True
-        self.stop_event.clear()
         with self.lock:
-            self.status["active"] = True
-            self.status["state"] = "RUN" if self.mode in ("demo", "sender", "single") else "WAIT"
-        target = {"demo": self._run_demo, "sender": self._run_sender,
-                  "receiver": self._run_receiver, "single": self._run_single}[self.mode]
-        self.worker_thread = threading.Thread(target=self._guarded, args=(target,), daemon=True)
-        self.worker_thread.start()
+            if self.alive():
+                return False
+            self.stopping = False
+            self.last_lines.clear()
+            self.proc = subprocess.Popen(
+                self.cmd, cwd=PROJECT_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, bufsize=1, encoding="utf-8", errors="replace")
+            p = self.proc
+        threading.Thread(target=self._reader, args=(p,), daemon=True).start()
+        if self.ping_s:
+            threading.Thread(target=self._pinger, args=(p,), daemon=True).start()
+        return True
 
-    def _guarded(self, target):
-        """Chyba vo workeri (napr. chybajuca kniznica motora) sa zobrazi ako FAULT."""
+    def send(self, line):
+        p = self.proc
+        if p is None or p.poll() is not None:
+            return False
         try:
-            target()
-        except Exception as err:
-            log.exception("worker zlyhal")
             with self.lock:
-                self.status["fault"] = f"Worker zlyhal: {err}"
-                self.status["state"] = "FAULT"
-                self.status["active"] = False
-            self.running = False
+                p.stdin.write(line + "\n")
+                p.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
 
-    def stop(self):
-        self.stop_event.set()
+    def stop(self, wait=True):
+        """quit -> (2 s) SIGTERM -> (3 s) SIGKILL. Sender pri quit aj SIGTERM zastavi motor sam."""
+        p = self.proc
+        if p is None or p.poll() is not None:
+            return
+        self.stopping = True
+        self.send("quit")
+        if not wait:
+            threading.Thread(target=self._finish_stop, args=(p,), daemon=True).start()
+            return
+        self._finish_stop(p)
+
+    def _finish_stop(self, p):
+        try:
+            p.wait(2.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        self.events.add("warn", f"{self.name}: neodpovedá na quit, posielam SIGTERM")
+        p.terminate()
+        try:
+            p.wait(3.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        p.kill()
+        self.events.add("critical", f"{self.name}: proces bol ukončený násilne, motor sa nemusel zastaviť. "
+                                    "Skontroluj motor, v prípade potreby vypni 24 V.")
+
+    def _pinger(self, p):
+        while p.poll() is None:
+            if not self.send("ping"):
+                return
+            time.sleep(self.ping_s)
+
+    def _reader(self, p):
+        for line in p.stdout:
+            line = line.rstrip()
+            if not line:
+                continue
+            self.last_lines.append(line)
+            if self.on_line:
+                self.on_line(line)
+        code = p.wait()
+        if code not in (0, None) and not self.stopping:
+            tail = " | ".join(list(self.last_lines)[-3:])
+            self.events.add("critical", f"{self.name}: proces skončil s kódom {code}: {tail}")
+
+
+class TelemetryServer(threading.Thread):
+    """Prijima telemetriu (UDP) od sendera a receivera a posiela prikazy receiveru."""
+
+    def __init__(self, dash, bind, port, allowed):
+        super().__init__(daemon=True)
+        self.dash = dash
+        self.allowed = set(allowed)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((bind, port))
+        self.sock.settimeout(0.5)
+        self.rx_addr = None
+        self.bad = 0
+        self.running = True
+
+    def run(self):
+        while self.running:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                if not self.running:
+                    return
+                continue
+            if addr[0] not in self.allowed:
+                self.bad += 1
+                continue
+            try:
+                msg = telemetry.decode(data)
+            except telemetry.TelemetryError:
+                self.bad += 1
+                continue
+            if msg[0] == "batch":
+                src, recs = msg[1], msg[2]
+                if src == telemetry.SRC_RX:
+                    self.rx_addr = addr
+                self.dash.on_batch(src, recs)
+            else:
+                st = msg[1]
+                if st.get("src") == "rx":
+                    self.rx_addr = addr
+                self.dash.on_status(st)
+
+    def command(self, cmd):
+        addr = self.rx_addr
+        if addr is None:
+            return False
+        try:
+            self.sock.sendto(cmd.encode("ascii"), addr)
+            return True
+        except OSError:
+            return False
+
+    def close(self):
         self.running = False
+        self.sock.close()
+
+
+class Dashboard:
+    def __init__(self, args):
+        self.mode = args.mode
+        self.events = Events()
+        self.cfg_tx = config.load(args.config_tx)
+        sc = self.cfg_tx.sender
+        self.max_rpm = float(sc.max_rpm)
+        self.ramp = float(sc.ramp_rpm_s)
+        self.hub = Hub(seconds=30.0, sample_hz=float(sc.sample_hz) or float(sc.rate_hz))
+        self.lock = threading.Lock()
+        self.tx_status, self.tx_seen = {}, 0.0
+        self.rx_status, self.rx_seen = {}, 0.0
+        self.tx_state_prev = self.rx_state_prev = None
+        self.rpm_cmd = 0.0
+        tel_target = f"127.0.0.1:{args.tel_port}"
+        allowed = {"127.0.0.1"}
+        if self.mode == "board":
+            allowed.add(str(self.cfg_tx.network.peer_ip))
+        self.tel = TelemetryServer(self, "0.0.0.0" if self.mode == "board" else "127.0.0.1",
+                                   args.tel_port, allowed)
+
+        py = sys.executable
+        common = ["--set", 'sender.log_path=""', "--set", 'sender.sample_log_path=""',
+                  "--set", f'sender.telemetry_addr="{tel_target}"']
+        tx_cmd = [py, "-u", "-m", "kd240sync", "sender", "--config", args.config_tx,
+                  "--watchdog", "1.5"] + common
+        if self.mode == "board":
+            tx_cmd.append("--rt")
+            ts = shutil.which("taskset")
+            if ts and hasattr(os, "sched_getaffinity"):
+                tx_cmd = [ts, "-c", f"0-{os.cpu_count() - 1}"] + tx_cmd    # server je na jadre 0, sender nie
+        self.sender = ManagedProc("Doska 1 (sender)", tx_cmd, self.events, ping_s=0.3,
+                                  on_line=self._sender_line)
+        self.receiver = None
+        if self.mode == "demo":
+            rx_cmd = [py, "-u", "-m", "kd240sync", "receiver", "--config", args.config_rx, "--eof-stop",
+                      "--set", 'receiver.log_path=""', "--set", 'receiver.sample_log_path=""',
+                      "--set", f'receiver.telemetry_addr="{tel_target}"']
+            self.receiver = ManagedProc("Doska 2 (receiver, simulacia)", rx_cmd, self.events,
+                                        on_line=self._receiver_line)
+
+        self.cond = threading.Condition()
+        self.msgs = collections.deque(maxlen=40)
+        self.msg_seq = 0
+        self.ev_last = 0
+        self.running = True
+
+    # --- zivotny cyklus ----------------------------------------------------------------------
+    def start(self):
+        self.tel.start()
+        if self.receiver:
+            self.receiver.start()
+        threading.Thread(target=self._ticker, daemon=True).start()
+        self.events.add("info", "Dashboard spustený, režim " + ("doska (reálne motory)" if self.mode == "board" else "demo (simulácia)"))
+
+    def shutdown(self):
+        self.running = False
+        self.sender.stop(wait=True)
+        if self.receiver:
+            self.receiver.stop(wait=True)
+        self.tel.close()
+
+    # --- vstup z telemetrie ------------------------------------------------------------------
+    def on_batch(self, src, recs):
+        self.hub.add_batch(src, recs)
+
+    def on_status(self, st):
+        now = time.monotonic()
         with self.lock:
-            self.status["state"] = "IDLE"
-            self.status["active"] = False
+            if st.get("src") == "tx":
+                self.tx_status, self.tx_seen = st, now
+                self.hub.set_sample_hz(st.get("sample_hz") or st.get("rate_hz"))
+            elif st.get("src") == "rx":
+                self.rx_status, self.rx_seen = st, now
+                self.hub.set_gain(st.get("g"))
 
-    def send_command(self, cmd_type, value):
-        self.commands.put((cmd_type, value))
+    def _sender_line(self, line):
+        if "seq=" in line or line.startswith("statistiky") or line.startswith("sender: prikazy"):
+            return
+        if "FAULT" in line:
+            return                                  # porucha ide do udalosti zo stavu telemetrie
+        line = line.replace("[sender] ", "")
+        if "Traceback" in line or "Error" in line:
+            self.events.add("critical", "Doska 1: " + line)
+        elif "[safety]" in line or "obmedzena" in line or "pozor" in line or "nepodarilo" in line:
+            self.events.add("warn", "Doska 1: " + line)
+        elif line.startswith("realtime") or line.startswith("[sender]"):
+            self.events.add("info", "Doska 1: " + line)
 
-    def get_status(self):
+    def _receiver_line(self, line):
+        if "Traceback" in line or "Error" in line:
+            self.events.add("critical", "Doska 2: " + line)
+        elif "[safety]" in line:
+            self.events.add("warn", "Doska 2: " + line)
+
+    # --- prikazy -----------------------------------------------------------------------------
+    def enable(self, on):
+        if on:
+            if self.sender.alive():
+                return True, "už beží"
+            self.rpm_cmd = 0.0
+            self.sender.start()
+            self.events.add("info", "Doska 1: zapínam pohon")
+            return True, "zapína sa"
+        if not self.sender.alive():
+            return True, "už je vypnutý"
+        self.sender.stop(wait=False)
+        self.events.add("info", "Doska 1: vypínam pohon, motor sa uvoľní")
+        return True, "vypina sa"
+
+    def estop(self):
+        self.sender.stop(wait=False)
+        sent = self.tel.command("disable")
+        self.events.add("critical", "STOP: pohon dosky 1 vypnutý" + (", motor dosky 2 uvoľnený" if sent else ""))
+        return True, "stop"
+
+    def setpoint(self, rpm):
+        if not self.sender.alive():
+            return False, "Pohon je vypnutý, najprv ho zapni."
+        rpm = max(-self.max_rpm, min(self.max_rpm, rpm))
+        if not self.sender.send(f"rpm {rpm:g}"):
+            return False, "Sender neprijal príkaz."
+        self.rpm_cmd = rpm
+        self.events.add("info", f"Žiadaná rýchlosť {rpm:g} ot/min")
+        return True, rpm
+
+    def rx_command(self, cmd):
+        if cmd not in ("reset", "enable", "disable"):
+            return False, "Neznámy príkaz."
+        if not self.tel.command(cmd):
+            return False, "Doska 2 neposiela telemetriu, príkaz sa nedá doručiť."
+        text = {"reset": "reset poruchy", "enable": "zapnúť sledovanie", "disable": "uvoľniť motor 2"}[cmd]
+        self.events.add("info", f"Doska 2: {text}")
+        return True, cmd
+
+    # --- stav --------------------------------------------------------------------------------
+    def status(self, track=False):
+        """track: zapisuj zmeny stavu do udalosti (len ticker, aby sa udalosti neopakovali)."""
+        now = time.monotonic()
         with self.lock:
-            st = copy.deepcopy(self.status)
-            st["ts"] = time.time()
-            return st
-
-    # --- Worker metody pre jednotlive rezimy ---
-
-    def _run_single(self, default_rpm=0.0):
-        """Ovladanie jedneho motora bez TSN siete."""
-        cfg = config.load(self.cfg_path, overrides={"motor": {"backend": self.backend}})
-        motor = motor_mod.create(cfg)
-        motor.open()
-        current_rpm = default_rpm
-        unw = angle.Unwrapper()
-        with self.lock:
-            self.status["state"] = "RUN"
-            self.status["active"] = True
-
-        try:
-            while not self.stop_event.is_set():
-                while not self.commands.empty():
-                    k, v = self.commands.get()
-                    if k == "rpm":
-                        current_rpm = float(v)
-                        motor.set_speed_rpm(current_rpm)
-                    elif k == "torque":
-                        motor.set_torque_a(float(v))
-                    elif k == "stop":
-                        current_rpm = 0.0
-                        motor.stop()
-                    elif k == "clear_fault":
-                        if hasattr(motor, "clear_faults"):
-                            motor.clear_faults()
-                        with self.lock:
-                            self.status["fault"] = ""
-
-                ms = motor.read()
-                th = unw.update(ms.theta_deg)
-                with self.lock:
-                    self.status["motor1"]["rpm_set"] = current_rpm
-                    self.status["motor1"]["speed_rpm"] = round(ms.speed_rpm, 1)
-                    self.status["motor1"]["theta_deg"] = round(th, 2)
-                    self.status["motor1"]["theta_mod"] = round(((th % 360.0) + 360.0) % 360.0, 1)
-                    self.status["motor1"]["turns"] = round(th / 360.0, 2)
-                time.sleep(0.01)
-        finally:
-            motor.stop()
-            motor.close()
-
-    def _run_demo(self):
-        base_overrides = {
-            "motor": {"backend": "sim"},
-            "network": {"port": 0, "bind_ip": "127.0.0.1", "peer_ip": "127.0.0.1"}
-        }
-        cfg = config.load(self.cfg_path, overrides=base_overrides)
-        rsock = net.make_receiver_socket(cfg, timeout_s=0.002)
-        rsock.setblocking(False)
-        port = rsock.getsockname()[1]
-        cfg["network"]["port"] = port
-        ssock = net.make_sender_socket(cfg)
-        # Virtualny cas: kazdy cyklus posunie simulaciu presne o dt, takze vypadky planovaca
-        # hostitelskeho PC (Windows) nevyrobia v demu falosnu regulacnu chybu.
-        vnow = [0]
-        vclock = lambda: vnow[0]
-        m1 = motor_mod.SimMotor(**cfg.motor.sim, clock=vclock)
-        m2 = motor_mod.SimMotor(**cfg.motor.sim, clock=vclock)
-        m1.open()
-        m2.open()
-
-        unw1 = angle.Unwrapper()
-        unw2 = angle.Unwrapper()
-        rate_hz = float(cfg.sender.rate_hz)
-        dt = 1.0 / rate_hz
-        ctrl = receiver.make_controller(cfg.receiver, cfg.safety)
-        loop = timing.PeriodicLoop(dt)
-        timeout_ns = int(float(cfg.receiver.timeout_ms) * 1e6)
-
-        # Model TSN linky pre demo (hodnoty z [sim_net] v konfiguracii)
-        sn = cfg.sim_net
-        rng = random.Random(1)
-        net_delay_us, net_jitter_us = float(sn.delay_us), float(sn.jitter_us)
-        net_spike_p, net_spike_us = float(sn.spike_prob), float(sn.spike_us)
-        net_loss = float(sn.loss)
-        pending = []
-        last_pkt = None
-        last_seq = -1
-        lost = net_lost = 0
-        new_pkt = False
-        lat_us = lat_ms = 0.0
-        last_err = 0.0
-
-        rpm_set = 0.0
-        ramp = RampLimiter(cfg.sender.ramp_rpm_s)
-        seq = 0
-        state = "RUN"
-        off_remote = off_local = 0.0
-        is_synced = False
-        max_err = float(cfg.receiver.max_error_deg)
-        sup = safety.Supervisor(cfg.safety, dt, max_err,
-                                float(cfg.sender.max_rpm) * float(cfg.safety.overspeed_factor))
-
-        with self.lock:
-            self.status["state"] = "RUN"
-            self.status["active"] = True
-            self.status["sync"]["rate_hz"] = rate_hz
-            # Uloz aktualne parametre regulatora do statusu
-            self.status["tuning"] = {
-                "kp": ctrl.kp, "kd": ctrl.kd, "ki": ctrl.ki,
-                "torque_limit_a": ctrl.limit, "slew_a_s": ctrl.slew,
-                "max_error_deg": max_err,
-            }
-
-        try:
-            while not self.stop_event.is_set():
-                loop.wait()
-                vnow[0] += int(dt * 1e9)
-                while not self.commands.empty():
-                    k, v = self.commands.get()
-                    if k == "rpm":
-                        rpm_set = float(v)
-                        if state != "FAULT":
-                            ramp.set_target(rpm_set)
-                    elif k == "stop":
-                        rpm_set = 0.0
-                        ramp.jump(0.0)
-                        m1.stop()
-                        m2.stop()
-                        ctrl.reset()
-                        is_synced = False
-                        last_err = 0.0
-                    elif k == "clear_fault":
-                        # Zastavime oba motory na 0, vycistime socket buffer a resetujeme zarovnanie
-                        rpm_set = 0.0
-                        ramp.jump(0.0)
-                        m1.stop()
-                        m2.stop()
-                        ctrl.reset()
-                        is_synced = False
-                        last_pkt = None
-                        pending = []
-                        last_err = 0.0
-                        while True:
-                            try:
-                                rsock.recvfrom(2048)
-                            except Exception:
-                                break
-                        state = "RUN"
-                        with self.lock:
-                            self.status["fault"] = ""
-                            self.status["state"] = "RUN"
-                            self.status["motor1"]["rpm_set"] = 0.0
-                            self.status["sync"]["error_deg"] = 0.0
-                    elif k == "tune":
-                        max_err = self._apply_tuning(ctrl, v, max_err, dt, cfg.safety)
-                        sup.max_err = max_err
-                        with self.lock:
-                            self.status["tuning"] = self._tuning_snapshot(ctrl, max_err)
-
-                # 1. Krok Sender (Motor 1): ziadana rychlost sa meni len rampou
-                if state != "FAULT" and ramp.value != ramp.target:
-                    m1.set_speed_rpm(ramp.update(dt))
-                st1 = m1.read()
-                th1 = unw1.update(st1.theta_deg)
-                pkt = protocol.Packet(seq, time.time_ns(), th1, st1.speed_rpm, protocol.FLAG_VALID)
-                ssock.sendto(protocol.pack(pkt), ("127.0.0.1", port))
-                seq += 1
-
-                # 2. Simulovana TSN siet: paket sa dorucí po case delay +- jitter, ojedinele
-                #    s dodatocnym oneskorenim (spike) alebo sa straci. Localhost je len transport.
-                while True:
-                    try:
-                        data, _ = rsock.recvfrom(2048)
-                        p = protocol.unpack(data)
-                    except (BlockingIOError, socket.timeout):
-                        break
-                    except protocol.ProtocolError:
-                        continue
-                    except OSError:
-                        break
-                    if rng.random() < net_loss:
-                        net_lost += 1
-                        continue
-                    delay_us = max(0.0, rng.gauss(net_delay_us, net_jitter_us))
-                    if rng.random() < net_spike_p:
-                        delay_us += net_spike_us
-                    pending.append((vnow[0] + int(delay_us * 1e3), delay_us, p))
-                now = vnow[0]
-                due = [x for x in pending if x[0] <= now]
-                if due:
-                    pending = [x for x in pending if x[0] > now]
-                    due.sort(key=lambda x: x[2].seq)
-                    for t_due, d_us, p in due:
-                        if p.seq > last_seq:
-                            if last_seq >= 0 and p.seq > last_seq + 1:
-                                lost += p.seq - last_seq - 1
-                            last_seq = p.seq
-                            last_pkt = (p, t_due, d_us)
-                            new_pkt = True
-
-                # 3. Krok Receiver (Motor 2)
-                st2 = m2.read()
-                local = unw2.update(st2.theta_deg)
-                out = 0.0
-
-                if state != "FAULT" and last_pkt is not None:
-                    rx_pkt, t_rx_mono, delay_us = last_pkt
-                    age_s = max(0, now - t_rx_mono) / 1e9
-                    if age_s * 1e9 > timeout_ns:
-                        # pakety neprichadzaju -> motor 2 uvolnit, po obnoveni sa znova zarovna
-                        if is_synced:
-                            m2.stop()
-                            ctrl.reset()
-                            is_synced = False
-                        err = 0.0
-                    else:
-                        remote = rx_pkt.theta_deg + rx_pkt.omega_rpm * 6.0 * age_s
-                        if not is_synced:
-                            off_remote, off_local = remote, local
-                            ctrl.reset()
-                            sup.reset()
-                            is_synced = True
-                        ref = off_local + (remote - off_remote)
-                        err = ref - local
-                        w_ff = rx_pkt.omega_rpm * 6.0
-                        out = ctrl.update(err, w_ff - st2.speed_rpm * 6.0, dt)
-                        reason = sup.check(now / 1e9, err, out, ctrl.limit, st2.speed_rpm)
-                        if new_pkt:
-                            lat_us = delay_us
-                            lat_ms = lat_us / 1000.0
-                            self.latencies_us.append(lat_us)
-                            self._note_jitter(lat_us)
-                            entry = self._packet_entry(rx_pkt, time.time_ns(), lat_us, lat_ms,
-                                                       th1, local, err, st1.speed_rpm, max_err)
-                            self.recent_packets.append(entry)
-                            self.csv_history.append(entry)
-                        if reason:
-                            # FAULT: zastavime OBA motory okamzite
-                            m1.stop()
-                            m2.stop()
-                            rpm_set = 0.0
-                            ramp.jump(0.0)
-                            out = 0.0
-                            state = "FAULT"
-                            with self.lock:
-                                self.status["fault"] = f"Poistka: {reason}"
-                                self.status["state"] = "FAULT"
-                                self.status["motor1"]["rpm_set"] = 0.0
-                        else:
-                            m2.set_torque_a(out)
-                        last_err = err
-                else:
-                    err = 0.0 if state == "FAULT" else last_err
-                new_pkt = False
-
-                avg_lat_us = sum(self.latencies_us) / len(self.latencies_us) if self.latencies_us else 0.0
-                jitter_us = self.jitter_us
-
-                with self.lock:
-                    self.status["state"] = state
-                    self.status["motor1"]["rpm_set"] = rpm_set
-                    self.status["motor1"]["speed_rpm"] = round(st1.speed_rpm, 1)
-                    self.status["motor1"]["theta_deg"] = round(th1, 2)
-                    self.status["motor1"]["theta_mod"] = round(((th1 % 360.0) + 360.0) % 360.0, 1)
-                    self.status["motor1"]["turns"] = round(th1 / 360.0, 2)
-                    self.status["motor2"]["speed_rpm"] = round(st2.speed_rpm, 1)
-                    self.status["motor2"]["theta_deg"] = round(local, 2)
-                    self.status["motor2"]["theta_mod"] = round(((local % 360.0) + 360.0) % 360.0, 1)
-                    self.status["motor2"]["turns"] = round(local / 360.0, 2)
-                    self.status["motor2"]["output_a"] = round(out, 3)
-                    self.status["sync"]["error_deg"] = round(err, 2)
-                    self.status["sync"]["seq"] = seq
-                    self.status["sync"]["lost_pkts"] = lost + net_lost
-                    self.status["sync"]["loop"] = loop.stats()
-                    self.status["sync"]["lat_ms"] = round(lat_ms, 3)
-                    self.status["sync"]["lat_us"] = round(lat_us, 1)
-                    self.status["sync"]["avg_lat_us"] = round(avg_lat_us, 1)
-                    self.status["sync"]["jitter_us"] = round(jitter_us, 1)
-                    self.status["recent_packets"] = list(self.recent_packets)
-        finally:
-            m1.stop()
-            m2.stop()
-            m1.close()
-            m2.close()
-            ssock.close()
-            rsock.close()
-
-    def _run_sender(self):
-        """Rezim Sender pre Dosku 1."""
-        cfg = config.load(self.cfg_path or "config/board1.toml", overrides={"motor": {"backend": self.backend}})
-        motor = motor_mod.create(cfg)
-        sock = net.make_sender_socket(cfg)
-        peer = (cfg.network.peer_ip, int(cfg.network.port))
-        period = 1.0 / float(cfg.sender.rate_hz)
-        loop = timing.PeriodicLoop(period)
-        unw = angle.Unwrapper()
-        rpm_set = min(abs(float(cfg.sender.initial_rpm)), self.max_rpm) * (1 if float(cfg.sender.initial_rpm) >= 0 else -1)
-        ramp = RampLimiter(cfg.sender.ramp_rpm_s)
-        ramp.set_target(rpm_set)
-
-        motor.open()
-        seq = 0
-        with self.lock:
-            self.status["state"] = "RUN"
-            self.status["active"] = True
-
-        try:
-            while not self.stop_event.is_set():
-                loop.wait()
-                while not self.commands.empty():
-                    k, v = self.commands.get()
-                    if k == "rpm":
-                        rpm_set = float(v)
-                        ramp.set_target(rpm_set)
-                    elif k == "stop":
-                        rpm_set = 0.0
-                        ramp.jump(0.0)
-                        motor.stop()
-                if ramp.value != ramp.target:
-                    motor.set_speed_rpm(ramp.update(period))
-
-                ms = motor.read()
-                th = unw.update(ms.theta_deg)
-                pkt = protocol.Packet(seq, time.time_ns(), th, ms.speed_rpm, protocol.FLAG_VALID)
-                sock.sendto(protocol.pack(pkt), peer)
-                seq += 1
-
-                with self.lock:
-                    self.status["motor1"]["rpm_set"] = rpm_set
-                    self.status["motor1"]["speed_rpm"] = round(ms.speed_rpm, 1)
-                    self.status["motor1"]["theta_deg"] = round(th, 2)
-                    self.status["motor1"]["theta_mod"] = round(((th % 360.0) + 360.0) % 360.0, 1)
-                    self.status["motor1"]["turns"] = round(th / 360.0, 2)
-                    self.status["sync"]["seq"] = seq
-        finally:
-            motor.stop()
-            for _ in range(5):          # povedz receiveru, ze koncime
-                try:
-                    sock.sendto(protocol.pack(protocol.Packet(
-                        seq, time.time_ns(), 0.0, 0.0, protocol.FLAG_STOP)), peer)
-                except OSError:
-                    break
-                seq += 1
-                time.sleep(0.005)
-            motor.close()
-            sock.close()
-
-    def _run_receiver(self):
-        """Rezim Receiver pre Dosku 2."""
-        cfg = config.load(self.cfg_path or "config/board2.toml", overrides={"motor": {"backend": self.backend}})
-        motor = motor_mod.create(cfg)
-        sock = net.make_receiver_socket(cfg)
-        sock.setblocking(False)
-        motor.open()
-
-        rc = cfg.receiver
-        rate_hz = float(rc.rate_hz)
-        dt = 1.0 / rate_hz
-        timeout_ns = int(float(rc.timeout_ms) * 1e6)
-        sign = 1.0 if int(rc.direction) >= 0 else -1.0
-        ratio = float(rc.ratio)
-        max_err = float(rc.max_error_deg)
-        ctrl = receiver.make_controller(rc, cfg.safety)
-        sup = safety.Supervisor(cfg.safety, dt, max_err,
-                                float(cfg.sender.max_rpm) * float(cfg.safety.overspeed_factor))
-        torque_mode = rc.mode == "torque_pd"
-        unw = angle.Unwrapper()
-        loop = timing.PeriodicLoop(dt)
-
-        state = "WAIT"
-        off_remote = off_local = 0.0
-        last_pkt = None          # (Packet, t_rx_wall_ns, t_rx_mono_ns)
-        last_seq = -1
-        lost = 0
-        with self.lock:
-            self.status["state"] = state
-            self.status["active"] = True
-            self.status["sync"]["rate_hz"] = rate_hz
-            self.status["tuning"] = self._tuning_snapshot(ctrl, max_err)
-
-        try:
-            while not self.stop_event.is_set():
-                now = loop.wait()
-                while not self.commands.empty():
-                    k, v = self.commands.get()
-                    if k == "stop":
-                        motor.stop()
-                        ctrl.reset()
-                        last_pkt = None
-                        if state == "RUN":
-                            state = "WAIT"
-                    elif k == "clear_fault":
-                        motor.stop()
-                        ctrl.reset()
-                        last_pkt = None
-                        state = "WAIT"
-                        while True:
-                            try:
-                                sock.recvfrom(2048)
-                            except Exception:
-                                break
-                        with self.lock:
-                            self.status["fault"] = ""
-                            self.status["state"] = "WAIT"
-                            self.status["sync"]["error_deg"] = 0.0
-                    elif k == "tune":
-                        max_err = self._apply_tuning(ctrl, v, max_err, dt, cfg.safety)
-                        sup.max_err = max_err
-                        with self.lock:
-                            self.status["tuning"] = self._tuning_snapshot(ctrl, max_err)
-
-                # Prijmi vsetky cakajuce pakety; last_pkt drzi najnovsi aj medzi cyklami
-                while True:
-                    try:
-                        data, _ = sock.recvfrom(2048)
-                        t_rx_wall = time.time_ns()
-                        t_rx_mono = time.monotonic_ns()
-                        p = protocol.unpack(data)
-                    except (BlockingIOError, socket.timeout):
-                        break
-                    except protocol.ProtocolError:
-                        continue
-                    except OSError:
-                        break
-                    if p.seq <= last_seq and not p.stop:
-                        continue
-                    if last_seq >= 0 and p.seq > last_seq + 1:
-                        lost += p.seq - last_seq - 1
-                    last_seq = max(last_seq, p.seq)
-                    last_pkt = (p, t_rx_wall, t_rx_mono)
-
-                ms = motor.read()
-                local = unw.update(ms.theta_deg)
-                err = 0.0
-                out = 0.0
-                lat_us = 0.0
-                lat_ms = 0.0
-
-                fresh = (last_pkt is not None and not last_pkt[0].stop
-                         and now - last_pkt[2] <= timeout_ns)
-                if state == "FAULT":
-                    pass
-                elif fresh:
-                    pkt, t_rx_wall, t_rx_mono = last_pkt
-                    age_s = (now - t_rx_mono) / 1e9     # vek paketu na tejto doske (monotonic)
-                    remote = pkt.theta_deg + pkt.omega_rpm * 6.0 * age_s
-                    if state == "WAIT":
-                        off_remote, off_local = remote, local
-                        ctrl.reset()
-                        sup.reset()
-                        state = "RUN"
-                    ref = off_local + sign * ratio * (remote - off_remote)
-                    w_ref = sign * ratio * pkt.omega_rpm * 6.0
-                    err = ref - local
-
-                    # Jednosmerna latencia (presna len pri PTP-synchronizovanych hodinach)
-                    lat_ns = max(0, t_rx_wall - pkt.t_tx_ns)
-                    lat_us = lat_ns / 1000.0
-                    lat_ms = lat_ns / 1_000_000.0
-                    if pkt.seq != self._last_logged_seq:
-                        self._last_logged_seq = pkt.seq
-                        self.latencies_us.append(lat_us)
-                        self._note_jitter(lat_us)
-                        entry = self._packet_entry(pkt, t_rx_wall, lat_us, lat_ms, pkt.theta_deg,
-                                                   local, err, ms.speed_rpm, max_err)
-                        self.recent_packets.append(entry)
-                        self.csv_history.append(entry)
-
-                    if torque_mode:
-                        out = ctrl.update(err, w_ref - ms.speed_rpm * 6.0, dt)
-                    else:
-                        out = ctrl.update(err, w_ref, dt)
-                    reason = sup.check(now / 1e9, err, out, getattr(ctrl, "limit", 0.0), ms.speed_rpm)
-                    if reason:
-                        motor.stop()
-                        out = 0.0
-                        state = "FAULT"
-                        with self.lock:
-                            self.status["fault"] = f"Poistka: {reason}"
-                    elif torque_mode:
-                        motor.set_torque_a(out)
-                    else:
-                        motor.set_speed_rpm(out)
-                elif state == "RUN":
-                    # Pakety neprichadzaju (alebo STOP) -> motor uvolnit
-                    motor.stop()
-                    ctrl.reset()
-                    state = "WAIT"
-
-                avg_lat_us = sum(self.latencies_us) / len(self.latencies_us) if self.latencies_us else 0.0
-                jitter_us = self.jitter_us
-
-                with self.lock:
-                    self.status["state"] = state
-                    self.status["motor2"]["speed_rpm"] = round(ms.speed_rpm, 1)
-                    self.status["motor2"]["theta_deg"] = round(local, 2)
-                    self.status["motor2"]["theta_mod"] = round(((local % 360.0) + 360.0) % 360.0, 1)
-                    self.status["motor2"]["turns"] = round(local / 360.0, 2)
-                    self.status["motor2"]["output_a"] = round(out, 3)
-                    self.status["sync"]["error_deg"] = round(err, 2)
-                    self.status["sync"]["seq"] = max(last_seq, 0)
-                    self.status["sync"]["lost_pkts"] = lost
-                    self.status["sync"]["loop"] = loop.stats()
-                    self.status["sync"]["lat_ms"] = round(lat_ms, 3)
-                    self.status["sync"]["lat_us"] = round(lat_us, 1)
-                    self.status["sync"]["avg_lat_us"] = round(avg_lat_us, 1)
-                    self.status["sync"]["jitter_us"] = round(jitter_us, 1)
-                    self.status["recent_packets"] = list(self.recent_packets)
-        finally:
-            motor.stop()
-            motor.close()
-            sock.close()
-
-    # --- Pomocne metody ---
-
-    @staticmethod
-    def _tuning_snapshot(ctrl, max_err):
-        return {
-            "kp": getattr(ctrl, "kp", 0.0), "kd": getattr(ctrl, "kd", 0.0),
-            "ki": getattr(ctrl, "ki", 0.0), "torque_limit_a": getattr(ctrl, "limit", 0.0),
-            "slew_a_s": getattr(ctrl, "slew", 0.0), "max_error_deg": max_err,
-        }
-
-    def request_tuning(self, params):
-        """Vola HTTP vlakno: obmedzi parametre na stabilny rozsah (safety.clamp_gains, moze trvat
-        desiatky ms, preto nie v riadiacej slucke) a posle ich workeru."""
-        with self.lock:
-            cur = dict(self.status["tuning"])
-        cur.update(params)
-        if self.speed_p:                    # jine jednotky (rpm/deg): overenie stability sa nepouzije
-            self.send_command("tune", cur)
-            return cur, []
-        v, warns = safety.clamp_gains(cur["kp"], cur["kd"], cur["ki"], cur["torque_limit_a"],
-                                      cur["slew_a_s"], cur["max_error_deg"], self.dt, self.safety_cfg)
-        with self.lock:
-            self.status["tuning_warn"] = warns
-        self.send_command("tune", v)
-        return v, warns
-
-    @staticmethod
-    def _apply_tuning(ctrl, v, max_err, dt=None, sc=None):
-        """Aplikuje uz obmedzene parametre na regulator a vrati aktualny max_err."""
-        if hasattr(ctrl, "kd"):
-            ctrl.kp, ctrl.kd, ctrl.ki = v["kp"], v["kd"], v["ki"]
-            ctrl.limit, ctrl.slew = v["torque_limit_a"], v["slew_a_s"]
-            ctrl.reset()                    # nove nastavenie nesmie zdedit stary integrator
+            tx, rx = dict(self.tx_status), dict(self.rx_status)
+            tx_age, rx_age = now - self.tx_seen, now - self.rx_seen
+        alive = self.sender.alive()
+        if not alive:
+            tx_state = "FAULT" if tx.get("state") == "FAULT" and tx_age < 30 else "OFF"
+        elif self.sender.stopping:
+            tx_state = "STOPPING"
+        elif tx_age < TEL_TIMEOUT_S and tx.get("state") == "RUN":
+            tx_state = "RUN"
         else:
-            ctrl.kp = v["kp"]
-        return v.get("max_error_deg", max_err)
-
-    def _note_jitter(self, lat_us):
-        """Jitter podla RFC 3550: vyhladena stredna absolutna zmena latencie (odolna voci spike)."""
-        if self._prev_lat_us is not None:
-            self.jitter_us += (abs(lat_us - self._prev_lat_us) - self.jitter_us) / 16.0
-        self._prev_lat_us = lat_us
-
-    @staticmethod
-    def _packet_entry(pkt, t_rx_wall_ns, lat_us, lat_ms, theta_remote, local, err, speed_rpm, max_err):
-        tx_dt = datetime.datetime.fromtimestamp(pkt.t_tx_ns / 1e9)
-        rx_dt = datetime.datetime.fromtimestamp(t_rx_wall_ns / 1e9)
+            tx_state = "STARTING"
+        rx_state = rx.get("state", "OFFLINE") if rx_age < TEL_TIMEOUT_S else "OFFLINE"
+        if track:
+            self._transitions(tx_state, tx, rx_state, rx)
         return {
-            "seq": pkt.seq,
-            "tx_time": tx_dt.strftime("%H:%M:%S.%f")[:-3],
-            "rx_time": rx_dt.strftime("%H:%M:%S.%f")[:-3],
-            "lat_us": round(lat_us, 1),
-            "lat_ms": round(lat_ms, 3),
-            "theta_m1": round(((theta_remote % 360.0) + 360.0) % 360.0, 1),
-            "theta_m2": round(((local % 360.0) + 360.0) % 360.0, 1),
-            "err_deg": round(err, 2),
-            "speed_rpm": round(speed_rpm, 1),
-            "status": "OK" if abs(err) <= max_err else "WARN",
+            "mode": self.mode,
+            "limits": {"max_rpm": self.max_rpm, "ramp_rpm_s": self.ramp},
+            "tx": {"state": tx_state, "fault": tx.get("fault", ""), "rpm_set": tx.get("rpm_set", 0.0) if alive else 0.0,
+                   "rpm_ref": tx.get("rpm_ref"), "overruns": tx.get("overruns"),
+                   "max_jitter_us": tx.get("max_jitter_us"), "rate_hz": tx.get("rate_hz"),
+                   "sample_hz": tx.get("sample_hz"), "ctrl": tx.get("mode")},
+            "rx": {"state": rx_state, "fault": rx.get("fault", ""), "rx": rx.get("rx"), "lost": rx.get("lost"),
+                   "reordered": rx.get("reordered"), "overruns": rx.get("overruns"),
+                   "max_jitter_us": rx.get("max_jitter_us"), "rate_hz": rx.get("rate_hz"),
+                   "max_error_deg": rx.get("max_error_deg"), "ctrl": rx.get("mode")},
         }
 
+    def _transitions(self, tx_state, tx, rx_state, rx):
+        if tx_state != self.tx_state_prev:
+            if tx_state == "RUN":
+                self.events.add("good", "Doska 1: pohon beží")
+            elif tx_state == "FAULT":
+                self.events.add("critical", "Doska 1: porucha: " + (tx.get("fault") or "neznáma"))
+            elif tx_state == "OFF" and self.tx_state_prev not in (None, "OFF"):
+                self.events.add("info", "Doska 1: pohon vypnutý")
+            self.tx_state_prev = tx_state
+        if rx_state != self.rx_state_prev:
+            msg = {"RUN": ("good", "Doska 2: sleduje motor 1"),
+                   "WAIT": ("info", "Doska 2: čaká na pakety, motor 2 je uvoľnený"),
+                   "OFF": ("info", "Doska 2: sledovanie vypnuté, motor 2 je uvoľnený"),
+                   "FAULT": ("critical", "Doska 2: porucha: " + (rx.get("fault") or "neznáma")),
+                   "OFFLINE": ("warn", "Doska 2: neposiela telemetriu")}.get(rx_state)
+            if msg and not (rx_state == "OFFLINE" and self.rx_state_prev is None):
+                self.events.add(*msg)
+            self.rx_state_prev = rx_state
 
-class DashboardHandler(SimpleHTTPRequestHandler):
-    """HTTP Request Handler pre API a staticke subory."""
+    # --- vysielanie do prehliadacov ----------------------------------------------------------
+    def _ticker(self):
+        while self.running:
+            t0 = time.monotonic()
+            try:
+                self.hub.advance()
+                data = self.hub.take_live()
+                st = self.status(track=True)
+                ev = self.events.since(self.ev_last)
+                if ev:
+                    self.ev_last = ev[-1]["id"]
+                msg = json.dumps({"data": data, "status": st, "events": ev}, separators=(",", ":"),
+                                 allow_nan=False).encode()
+                with self.cond:
+                    self.msg_seq += 1
+                    self.msgs.append((self.msg_seq, msg))
+                    self.cond.notify_all()
+            except Exception as e:      # ticker nesmie spadnut, inak prehliadac stratil obraz
+                print(f"[ticker] chyba: {e!r}", flush=True)
+            time.sleep(max(0.0, TICK_S - (time.monotonic() - t0)))
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=STATIC_DIR, **kwargs)
+    def initial_message(self):
+        return json.dumps({"hello": True, "status": self.status(), "events": self.events.since(0),
+                           "columns": list(COLUMNS), "states": STATE_NAMES},
+                          separators=(",", ":"), allow_nan=False).encode()
+
+
+# --- HTTP ---------------------------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    server_version = "kd240dash/2"
+    protocol_version = "HTTP/1.1"
 
     @property
-    def manager(self):
-        return getattr(self.server, "manager", None)
+    def dash(self) -> Dashboard:
+        return self.server.dash
 
-    def do_GET(self):
-        if self.path == "/favicon.ico":
-            self.send_response(204)
-            self.end_headers()
+    def log_message(self, fmt, *args):
+        msg = fmt % args
+        if "/api/stream" in msg or "/static/" in msg:
             return
-        if self.path == "/api/status":
-            st = self.manager.get_status() if self.manager else {}
-            self._send_json(st)
-        elif self.path == "/api/export_csv":
-            self._send_csv()
-        else:
-            if self.path == "/" or not self.path:
-                self.path = "/index.html"
-            super().do_GET()
+        # token z URL sa nesmie dostat do logu
+        sys.stderr.write(f"{self.address_string()} {msg.split('?')[0]}\n")
 
-    def do_POST(self):
-        if not self._origin_ok():
-            self.send_error(403, "Zly Origin")
-            return
-        try:
-            content_len = min(int(self.headers.get("Content-Length", 0)), 4096)
-            post_data = self.rfile.read(content_len) if content_len > 0 else b"{}"
-            body = json.loads(post_data.decode("utf-8"))
-            if not isinstance(body, dict):
-                raise ValueError("telo musi byt objekt")
-        except (ValueError, UnicodeDecodeError):
-            self._send_json({"ok": False, "error": "neplatny JSON"}, 400)
-            return
-
-        if not self.manager:
-            self.send_error(503, "Manager nie je pripraveny")
-            return
-
-        mgr = self.manager
-        try:
-            if self.path == "/api/speed":
-                rpm = _finite(body.get("rpm"), "rpm")
-                if abs(rpm) > mgr.max_rpm:
-                    raise ValueError(f"rpm mimo rozsahu +-{mgr.max_rpm:.0f}")
-                mgr.send_command("rpm", rpm)
-                self._send_json({"ok": True, "speed": rpm})
-            elif self.path == "/api/torque":
-                amps = _finite(body.get("amps"), "amps")
-                if abs(amps) > MAX_TORQUE_A:
-                    raise ValueError(f"prud mimo rozsahu +-{MAX_TORQUE_A} A")
-                mgr.send_command("torque", amps)
-                self._send_json({"ok": True, "torque": amps})
-            elif self.path == "/api/stop":
-                mgr.send_command("stop", 0)
-                self._send_json({"ok": True, "stopped": True})
-            elif self.path == "/api/clear_fault":
-                mgr.send_command("clear_fault", 0)
-                self._send_json({"ok": True, "cleared": True})
-            elif self.path == "/api/tune":
-                params = {}
-                for key, (lo, hi) in TUNE_LIMITS.items():
-                    if key in body:
-                        v = _finite(body[key], key)
-                        if not lo <= v <= hi:
-                            raise ValueError(f"{key} mimo rozsahu <{lo}, {hi}>")
-                        params[key] = v
-                applied, warns = mgr.request_tuning(params)
-                self._send_json({"ok": True, "tuning": applied, "warnings": warns})
-            else:
-                self.send_error(404, "Endpoint nenajdeny")
-        except ValueError as err:
-            self._send_json({"ok": False, "error": str(err)}, 400)
+    # autentifikacia
+    def _authed(self):
+        token = self.server.token
+        cookie = self.headers.get("Cookie", "")
+        for part in cookie.split(";"):
+            name, _, val = part.strip().partition("=")
+            if name == COOKIE and hmac.compare_digest(val.encode(), token.encode()):
+                return True
+        return False
 
     def _origin_ok(self):
-        """Blokuje cross-site POST (CSRF): Origin, ak je poslany, musi sedniet s Host."""
         origin = self.headers.get("Origin")
         if not origin:
             return True
-        host = self.headers.get("Host", "")
-        return origin.split("://", 1)[-1] == host
+        return origin.split("://", 1)[-1] == self.headers.get("Host", "")
 
-    def _send_json(self, data, status=200):
-        resp = json.dumps(data).encode("utf-8")
+    def _headers(self, status, ctype, length=None, extra=None):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(resp)))
+        self.send_header("Content-Type", ctype)
+        if length is not None:
+            self.send_header("Content-Length", str(length))
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
+
+    def _send(self, status, body, ctype="application/json", extra=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, allow_nan=False).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self._headers(status, ctype, len(body), {"Cache-Control": "no-store", **(extra or {})})
         try:
-            self.wfile.write(resp)
-        except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
-            # Client closed the connection, ignore it
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
-    def _send_csv(self):
-        if not self.manager:
-            self.send_error(503, "Manager nedostupny")
+    def do_GET(self):
+        url = urlparse(self.path)
+        path = url.path
+        if path == "/" and "token" in parse_qs(url.query):
+            tok = parse_qs(url.query)["token"][0]
+            if hmac.compare_digest(tok.encode(), self.server.token.encode()):
+                cookie = f"{COOKIE}={self.server.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"
+                self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": cookie})
+            else:
+                self._send(403, LOCKED_PAGE, "text/html; charset=utf-8")
             return
-        lines = ["seq,tx_time,rx_time,lat_us,lat_ms,theta_m1_deg,theta_m2_deg,err_deg,speed_rpm,status\n"]
-        with self.manager.lock:
-            history = list(self.manager.csv_history)
-        for p in history:
-            lines.append(f"{p['seq']},{p['tx_time']},{p['rx_time']},{p['lat_us']},{p['lat_ms']},{p['theta_m1']},{p['theta_m2']},{p['err_deg']},{p['speed_rpm']},{p['status']}\n")
-        csv_bytes = "".join(lines).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/csv; charset=utf-8")
-        self.send_header("Content-Disposition", 'attachment; filename="tsn_timing_log.csv"')
-        self.send_header("Content-Length", str(len(csv_bytes)))
-        self.end_headers()
-        try:
-            self.wfile.write(csv_bytes)
-        except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
-            # Client closed the connection, ignore it
-            pass
+        if path == "/favicon.ico":
+            self._send(204, b"", "text/plain")
+            return
+        if not self._authed():
+            if path == "/":
+                self._send(401, LOCKED_PAGE, "text/html; charset=utf-8")
+            else:
+                self._send(401, {"ok": False, "error": "chyba prihlasenie"})
+            return
+        if path == "/":
+            self._static("index.html")
+        elif path.startswith("/static/"):
+            self._static(path[len("/static/"):])
+        elif path == "/api/stream":
+            self._stream()
+        elif path == "/api/status":
+            self._send(200, self.dash.status())
+        elif path in ("/api/capture", "/api/capture.csv"):
+            try:
+                s = float(parse_qs(url.query).get("s", ["10"])[0])
+            except ValueError:
+                s = 10.0
+            s = s if math.isfinite(s) else 10.0
+            cap = self.dash.hub.capture(max(0.5, min(30.0, s)))
+            if path.endswith(".csv"):
+                self._send(200, capture_csv(cap), "text/csv; charset=utf-8",
+                           {"Content-Disposition": f'attachment; filename="kd240_zaznam_{time.strftime("%Y%m%d_%H%M%S")}.csv"'})
+            else:
+                self._send(200, cap)
+        else:
+            self._send(404, {"ok": False, "error": "nenajdene"})
 
-    def log_message(self, format, *args):
-        # Potlacenie floodovania konzoly pre /api/status polling
+    def _static(self, name):
+        ctype = STATIC_FILES.get(name)
+        if ctype is None:
+            self._send(404, {"ok": False, "error": "nenajdene"})
+            return
+        with open(os.path.join(STATIC_DIR, name), "rb") as f:
+            body = f.read()
+        self._send(200, body, ctype)
+
+    def _stream(self):
+        self.close_connection = True
+        self._headers(200, "text/event-stream; charset=utf-8", None,
+                      {"Cache-Control": "no-store", "Connection": "close", "X-Accel-Buffering": "no"})
+        dash = self.dash
         try:
-            msg = format % args
-            if "/api/status" in msg or "/favicon.ico" in msg:
+            self.wfile.write(b"data: " + dash.initial_message() + b"\n\n")
+            self.wfile.flush()
+            with dash.cond:
+                last = dash.msg_seq
+            while dash.running:
+                with dash.cond:
+                    dash.cond.wait_for(lambda: dash.msg_seq > last or not dash.running, timeout=2.0)
+                    pending = [(s, m) for s, m in dash.msgs if s > last]
+                if not pending:
+                    self.wfile.write(b": keepalive\n\n")
+                for s, m in pending:
+                    self.wfile.write(b"data: " + m + b"\n\n")
+                    last = s
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
+
+    def do_POST(self):
+        if not self._authed():
+            self._send(401, {"ok": False, "error": "chyba prihlasenie"})
+            return
+        if not self._origin_ok():
+            self._send(403, {"ok": False, "error": "zly Origin"})
+            return
+        if not self.headers.get("Content-Type", "").startswith("application/json"):
+            self._send(415, {"ok": False, "error": "ocakava sa application/json"})
+            return
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= n <= MAX_BODY:
+                raise ValueError("prilis velke telo")
+            body = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("telo musi byt objekt")
+        except (ValueError, UnicodeDecodeError):
+            self._send(400, {"ok": False, "error": "Neplatný JSON."})
+            return
+        dash = self.dash
+        path = urlparse(self.path).path
+        try:
+            if path == "/api/enable":
+                ok, res = dash.enable(bool(body.get("on")))
+            elif path == "/api/setpoint":
+                rpm = body.get("rpm")
+                if isinstance(rpm, bool) or not isinstance(rpm, (int, float)) or not math.isfinite(rpm):
+                    raise ValueError("rpm musí byť konečné číslo")
+                ok, res = dash.setpoint(float(rpm))
+            elif path == "/api/estop":
+                ok, res = dash.estop()
+            elif path == "/api/rx":
+                ok, res = dash.rx_command(str(body.get("cmd", "")))
+            else:
+                self._send(404, {"ok": False, "error": "nenajdene"})
                 return
-            sys.stderr.write(f"{self.address_string()} - - [{self.log_date_time_string()}] {msg}\n")
-        except Exception:
+        except ValueError as e:
+            self._send(400, {"ok": False, "error": str(e)})
+            return
+        self._send(200 if ok else 409, {"ok": ok, "result" if ok else "error": res})
+
+
+LOCKED_PAGE = """<!doctype html><html lang="sk"><meta charset="utf-8"><title>KD240 TSN Sync</title>
+<body style="font-family:system-ui,sans-serif;background:#0b0b0b;color:#efefef;display:grid;place-items:center;height:100vh;margin:0">
+<div style="max-width:30rem;line-height:1.5"><h1 style="font-size:1.25rem">Pristup nie je povoleny</h1>
+<p>Otvor adresu s tokenom, ktoru vypisal server pri starte (subor s tokenom je na doske).</p></div></body></html>"""
+
+
+def capture_csv(cap):
+    cols = ["t", "k"] + list(COLUMNS)
+    names = {"t": "t_s", "k": "k", "wref": "rpm_ref", "w1": "speed1_rpm", "w2": "speed2_rpm", "e": "sync_err_deg",
+             "u1": "u1_v", "u2": "u2_v", "skew": "sample_skew_us", "lat": "lat_ms", "st2": "state2"}
+    lines = [",".join(names[c] for c in cols)]
+    for i in range(len(cap["t"])):
+        lines.append(",".join("" if cap[c][i] is None else str(cap[c][i]) for c in cols))
+    return ("\n".join(lines) + "\n").encode()
+
+
+def load_token(path):
+    path = os.path.expanduser(path)
+    try:
+        with open(path, encoding="ascii") as f:
+            tok = f.read().strip()
+        if len(tok) >= 20:
+            return tok
+    except OSError:
+        pass
+    tok = secrets.token_urlsafe(24)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(tok + "\n")
+    return tok
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="KD240 TSN Sync: webovy dashboard (ovladanie a osciloskop)")
+    ap.add_argument("--mode", choices=["board", "demo"], default="demo")
+    ap.add_argument("--config-tx", default=None, help="config sendera (predvolene board1.toml / demo_board1.toml)")
+    ap.add_argument("--config-rx", default="config/demo_board2.toml", help="config receivera v deme")
+    ap.add_argument("--host", default="127.0.0.1", help="adresa HTTP servera (na doske Tailscale IP)")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--tel-port", type=int, default=5010, help="UDP port telemetrie")
+    ap.add_argument("--token-file", default="~/.kd240sync_dashboard_token")
+    args = ap.parse_args(argv)
+    if args.config_tx is None:
+        args.config_tx = "config/board1.toml" if args.mode == "board" else "config/demo_board1.toml"
+    os.chdir(PROJECT_ROOT)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")    # diakritika v udalostiach na konzole Windows
+        except (AttributeError, ValueError):
             pass
 
+    if args.mode == "board" and hasattr(os, "sched_setaffinity"):
+        try:
+            os.sched_setaffinity(0, {0})     # server mimo jadier RT slucky (sender ide cez taskset na 1 az 3)
+        except OSError:
+            pass
+    token = load_token(args.token_file)
+    dash = Dashboard(args)
+    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    httpd.daemon_threads = True
+    httpd.dash = dash
+    httpd.token = token
+    dash.start()
+    print(f"Dashboard: http://{args.host}:{args.port}/  (token je v subore {args.token_file})", flush=True)
 
-def main():
-    parser = argparse.ArgumentParser(description="KD240 TSN Synchronizacny Web Dashboard")
-    parser.add_argument("--mode", choices=["demo", "sender", "receiver", "single"], default="demo",
-                        help="Rezim servera: demo (simulacia 2 motorov), sender, receiver, single (jeden motor)")
-    parser.add_argument("--backend", choices=["sim", "foc_lib"], default=None,
-                        help="Backend motora (default: sim pre demo, foc_lib pre sender/receiver)")
-    parser.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
-    parser.add_argument("--host", default=None,
-                        help="Listen adresa (default: 127.0.0.1 pre demo, 0.0.0.0 pre rezimy s motorom)")
-    parser.add_argument("--config", default=None, help="Cesta ku konfiguracnemu toml")
-
-    args = parser.parse_args()
-
-    if args.host is None:
-        args.host = "127.0.0.1" if args.mode == "demo" else "0.0.0.0"
-    # Nastav backend
-    if args.backend is None:
-        args.backend = "sim" if args.mode == "demo" else "foc_lib"
-
-    print("=" * 65)
-    print("      KD240 TSN SYNC — MODERN WEB DASHBOARD & CONTROLLER      ")
-    print("=" * 65)
-    print(f"Rezim:   {args.mode.upper()}")
-    print(f"Backend: {args.backend}")
-    print(f"Server:  http://{args.host}:{args.port}")
-    if args.host not in ("127.0.0.1", "localhost"):
-        print("POZOR:   dashboard nema autentifikaciu, ovlada motor komukolvek v sieti. "
-              "Pouzi len v doveryhodnej sieti (Tailscale/TSN).")
-    print("=" * 65)
-
-    manager = SystemManager(mode=args.mode, backend=args.backend, cfg_path=args.config)
-    manager.start()
-
-    server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
-    server.manager = manager
+    def bye(*_):
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+    signal.signal(signal.SIGINT, bye)
+    signal.signal(signal.SIGTERM, bye)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, bye)
     try:
-        print(f"\nDashboard bezi! Otvor v prehliadaci: http://localhost:{args.port} (alebo IP dosky)")
-        print("Pre ukoncenie stlac Ctrl+C\n")
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nUkoncujem server...")
+        httpd.serve_forever(poll_interval=0.5)
     finally:
-        manager.stop()
-        server.server_close()
-        print("Server zastaveny.")
+        dash.shutdown()
+        httpd.server_close()
+        print("Dashboard ukonceny, pohon vypnuty", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

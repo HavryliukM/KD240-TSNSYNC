@@ -68,6 +68,8 @@ DEFAULTS = {
         "sample_hz": 0.0,
         "sync_clock": False,
         "sample_log_path": "",
+        # Telemetria pre webovy dashboard (kd240sync/telemetry.py): "ip:port", "" = vypnute
+        "telemetry_addr": "",
     },
     "speed_pi": {
         # Vlastny regulator rychlosti cez napatie (controller.SpeedPI), lebo rezim Speed kniznice AMD ma
@@ -104,6 +106,8 @@ DEFAULTS = {
         # paketu: predpoved referencie potom zahrna aj cas sendera od citania po odoslanie a cestu sietou.
         # 20. 12. 2026 vek od prijatia chybal ~0,6 ms a motor 2 o tolko zaostaval (0,45 deg pri 100 ot/min).
         "sample_age": True,
+        # Telemetria pre webovy dashboard ako v [sender]; dashboard moze poslat prikaz reset/enable/disable
+        "telemetry_addr": "",
         # Zosilnenia musia prejst overenim stability v kd240sync/safety.py (inak sa znizia).
         # Kp = moment [A] na stupen chyby; Kd = tlmenie na rychlostnu chybu
         # Na realnej doske zacni s kp 0.011 a kd 0.00045

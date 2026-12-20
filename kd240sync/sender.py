@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from . import cogging, protocol, safety
+from . import cogging, protocol, safety, telemetry
 from .angle import Unwrapper
 from .controller import RampLimiter, SpeedPI
 from .timing import PeriodicLoop, SampleLog, sampling
@@ -19,8 +19,11 @@ TX_SAMPLE_COLUMNS = [("k", "q"), ("t_ns", "q"), ("theta_deg", "d"), ("speed_rpm"
                      ("rpm_ref", "d"), ("rpm_set", "d")]
 
 
-def stdin_commands(q: "queue.SimpleQueue", stop_event: threading.Event):
-    """Cita prikazy z terminalu: 'rpm 500', 'stop', 'quit'."""
+def stdin_commands(q: "queue.SimpleQueue", stop_event: threading.Event, eof_stop: bool = False):
+    """Cita prikazy z terminalu: 'rpm 500', 'stop', 'quit', 'ping' (watchdog dashboardu).
+
+    eof_stop: koniec vstupu (napr. padol dashboard, ktory sender spustil) motor zastavi.
+    """
     for line in sys.stdin:
         parts = line.split()
         if not parts:
@@ -33,14 +36,20 @@ def stdin_commands(q: "queue.SimpleQueue", stop_event: threading.Event):
                 print("rpm vyzaduje cislo")
         elif cmd == "stop":
             q.put(("rpm", 0.0))
+        elif cmd == "ping":
+            q.put(("ping", 0.0))
         elif cmd in ("quit", "exit", "q"):
             stop_event.set()
             return
         else:
             print("prikazy: rpm <cislo> | stop | quit")
+    if eof_stop:
+        print("[sender] koniec vstupu -> stop", flush=True)
+        stop_event.set()
 
 
-def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
+def run(cfg, motor, sock, stop_event, commands=None, quiet=False, watchdog_s=0.0) -> dict:
+    """watchdog_s > 0: ak do tolko sekund nepride ziadny prikaz (dashboard posiela 'ping'), motor sa zastavi."""
     sc = cfg.sender
     peer = (cfg.network.peer_ip, int(cfg.network.port))
     period = 1.0 / float(sc.rate_hz)
@@ -69,6 +78,18 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
     seq = 0
     t0 = time.monotonic()
     last_print = t0
+    tel = telemetry.TelemetrySender(sc.telemetry_addr, telemetry.SRC_TX) if sc.telemetry_addr else None
+    sync = bool(sc.sync_clock)
+    last_tel = 0.0
+    last_cmd = t0
+
+    def tel_status(state):
+        tel.status({"src": "tx", "state": state, "fault": fault, "rpm_set": rpm_set, "rpm_ref": ramp.value,
+                    "seq": seq, "overruns": loop.overruns, "max_jitter_us": loop.max_jitter_ns / 1e3,
+                    "mode": mode, "rate_hz": float(sc.rate_hz), "sample_hz": float(sc.sample_hz),
+                    "max_rpm": float(sc.max_rpm), "ramp_rpm_s": float(sc.ramp_rpm_s), "sync_clock": sync,
+                    "tel_errors": tel.errors})
+
     motor.open()
     try:
         initial = float(sc.initial_rpm)
@@ -80,15 +101,23 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
             t_ns = time.time_ns()
             ms = motor.read()
             theta = unw.update(ms.theta_deg)
+            if tel is not None:
+                tel.add(loop.k, theta, ms.speed_rpm, out, ramp.value, loop.lag_us(t_ns) if sync else 0.0)
             if loop.k % div:                            # len vzorka, riadenie a paket az v dalsom cykle
                 if slog is not None:
                     slog.add(loop.k, t_ns, theta, ms.speed_rpm, out, ramp.value, rpm_set)
                 continue
             while commands is not None and not commands.empty():
                 kind, val = commands.get()
+                last_cmd = time.monotonic()
                 if kind == "rpm":
                     rpm_set = _clamp_rpm(val, sc, quiet)
                     ramp.set_target(rpm_set)
+            if watchdog_s and time.monotonic() - last_cmd > watchdog_s:
+                fault = f"watchdog: dashboard {watchdog_s:.1f} s neposlal prikaz"
+                if not quiet:
+                    print(f"[sender] FAULT: {fault}", flush=True)
+                break
             ramp_prev = ramp.value
             if pi is None and ramp.value != ramp.target:
                 motor.set_speed_rpm(ramp.update(period))
@@ -111,6 +140,9 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
             if slog is not None:
                 slog.add(loop.k, t_ns, theta, ms.speed_rpm, out, ramp.value, rpm_set)
             now = time.monotonic()
+            if tel is not None and now - last_tel >= telemetry.STATUS_PERIOD_S:
+                last_tel = now
+                tel_status("RUN")
             if not quiet and now - last_print >= 1.0:
                 last_print = now
                 print(f"[sender] seq={seq} zadane={rpm_set:.0f} rpm "
@@ -129,6 +161,10 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
                 seq += 1
                 time.sleep(0.005)
             motor.close()
+            if tel is not None:
+                tel.flush()
+                tel_status("FAULT" if fault else "OFF")
+                tel.close()
         if sc.log_path and log:
             with open(sc.log_path, "w", newline="") as f:
                 w = csv.writer(f)
