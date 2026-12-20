@@ -431,7 +431,7 @@ Prečo nestačí samotný postup od AMD (overené 20. 12. 2026):
 - `start_ptp.sh` spúšťa `ptp4l` napevno na `eth1`. Skript ho spustí na porte s linkou. `eth1` aj `eth2` majú hardvérové časové značky na spoločných hodinách `/dev/ptp1`.
 - NetworkManager po načítaní firmvéru skúša DHCP na `ep`, `eth1`, `eth2`. Skript ich zapíše ako nespravované (`/etc/NetworkManager/conf.d/90-tsn-unmanaged.conf`).
 - NTP na doske 1 ide cez pomalú sieť: `systemd-timesyncd` mal odchýlku desiatky ms a systémový čas doťahoval o stovky ppm. `phc2sys` to prenášal do PTP hodín a cez PTP na dosku 2, latencia v logu receivera potom kolísala o stovky µs. Preto je NTP počas TSN vypnuté.
-- Ovládač TSN občas dodá časovú značku odoslaného rámca neskoro. S limitom 10 ms z AMD konfigurácie port PTP spadol na 16 s do FAULTY. Skript dáva `ptp4l` limit 100 ms a zotavenie po 1 s.
+- Ovládač TSN občas dodá časovú značku odoslaného rámca neskoro. S limitom 10 ms z AMD konfigurácie port PTP spadol na 16 s do FAULTY. Skript dáva `ptp4l` limit 100 ms a zotavenie po 1 s. Príčinou bol hlavne náš RT proces na jadre 0, kde sú všetky prerušenia TSN: 3 s záťaže jadra 0 pri SCHED_FIFO 50 vyvolali 2 výpadky, jadrá 1 až 3 žiadny. Preto `--rt` presúva sender, receiver aj nástroje na jadrá 1 až 3 (`kd240sync/timing.py`).
 
 Namerané po nastavení: ping cez `ep.20` RTT asi 0,4 ms, PTP slave po ustálení `rms` 5 až 7 ns (max asi 11 ns), oneskorenie linky 303 ns.
 
@@ -513,18 +513,20 @@ scripts/run_sender.sh config/board1_handturn.toml
 
 ### Fáza 2: Motor na doske 1, sieť na doske 2
 
-Po doplnení `foc_lib.py`:
+Doska 2 (stále simulovaný motor, spusti prvú):
+```bash
+scripts/run_receiver.sh config/board2_netonly.toml --rt
+```
 
 Doska 1:
 ```bash
-scripts/run_sender.sh config/board1.toml
-# V termináli zadaj: rpm 500
+scripts/run_sender.sh config/board1.toml --rt
+# V termináli zadaj: rpm 100, rpm 200, rpm -100, stop, quit
 ```
 
-Doska 2 (stále simulovaný motor):
-```bash
-scripts/run_receiver.sh config/board2_netonly.toml
-```
+> 20. 12. 2026, profil 100 → 200 → −100 → 0 ot/min (61 s, vlastný PI na doske 1): 12 186 paketov, 0 stratených,
+> jednosmerné oneskorenie medián 0,23 ms, p99 0,41 ms, max 1,1 ms. Rýchlosť z polohy 100,6 / 200,4 / −100,6 ot/min.
+> Simulovaný motor na doske 2 sledoval s chybou RMS 0,61°, max 3,2°.
 
 ### Fáza 3: Úplný test s oboma motormi
 
@@ -534,27 +536,28 @@ scripts/run_receiver.sh config/board2_netonly.toml
 Pred štartom:
 
 1. Oba motory upevnené a nezaťažené, ruky mimo rotorov
-2. Po ruke máš vypnutie 24 V
-3. `board2.toml`: `torque_limit_a = 0.1`, `max_error_deg = 60`, `slew_a_s = 20`
-4. `board1.toml`: `max_rpm = 1000`
-5. TSN sieť funguje (`ping 111.222.0.20` OK)
+2. Po ruke máš vypnutie 24 V pri oboch doskách
+3. `board2.toml`: `mode = "voltage_pd"`, `voltage_limit_v = 1.0` (asi 400 ot/min), `max_error_deg = 60`, `timeout_ms = 50`,
+   tabuľka coggingu motora dosky 2
+4. `board1.toml`: `max_rpm = 500`; receiver s limitom 1,0 V nestíha viac ako asi 300 ot/min
+5. TSN sieť a PTP bežia (`scripts/tsn_up.sh` na oboch doskách, `ping 111.222.0.20` OK)
 
 Postup:
 
 ```bash
 # 1. Doska 2 (receiver) — spusti ako prvý
-scripts/run_receiver.sh config/board2.toml
+scripts/run_receiver.sh config/board2.toml --rt
 # Stav: WAIT
 
 # 2. Doska 1 (sender)
-scripts/run_sender.sh config/board1.toml
+scripts/run_sender.sh config/board1.toml --rt
 # Receiver prejde do RUN (zarovnané), motor 2 stojí
 
 # 3. Na doske 1 zadaj rýchlosť:
-rpm 300
+rpm 100
 # Motor 2 sa má rozbehnúť v rovnakom smere
 
-# 4. Postupne zvyšuj: rpm 500, rpm 1000
+# 4. Ďalej napr.: rpm 200, rpm -100
 
 # 5. Ukončenie:
 stop                   # rýchlosť na 0
@@ -563,6 +566,22 @@ quit                   # ukončí sender (pošle STOP receiveru)
 ```
 
 > Ak sa motor 2 točí opačne → `stop`, ukonči oba programy, v `board2.toml` zmeň `direction = -1`.
+
+> 20. 12. 2026, oba skutočné motory, profil 100 → 200 → −100 → 0 ot/min (61 s), dva behy:
+>
+> | | beh 1 | beh 2 |
+> |---|---|---|
+> | pakety / stratené | 12 185 / 0 | 12 184 / 0 |
+> | chyba polohy motora 2, celý beh: RMS / p95 / max | 0,86° / 2,0° / 4,1° | 0,87° / 1,7° / 4,9° |
+> | ustálené 100 ot/min: RMS / max | 0,64° / 3,2° | 0,69° / 2,8° |
+> | ustálené 200 ot/min: RMS / max | 0,94° / 3,0° | 0,98° / 3,2° |
+> | ustálené −100 ot/min: RMS / max | 0,62° / 2,1° | 0,66° / 1,9° |
+> | rozbehy a zmeny rýchlosti: RMS / max | 1,97° / 4,0° | 2,12° / 4,9° |
+> | jednosmerné oneskorenie: medián / max | 0,14 ms / 1,1 ms | 0,23 ms / 0,64 ms |
+>
+> Priemerné otáčky oboch motorov sa v ustálených úsekoch zhodujú na 0,1 ot/min, stredná chyba je pod 0,02°, takže
+> motor 2 voči motoru 1 neuteká. Žiadny FAULT. V behu 1 spadol PTP na doske 2 pri skončení receivera (zápis CSV na
+> jadre 0, pozri `timing.try_realtime`); v behu 2 už RT procesy bežia mimo jadra 0 a PTP nespadol ani raz.
 
 ---
 
