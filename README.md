@@ -623,8 +623,11 @@ a rozdiel rýchlostí. Graf uloží do `<rx>_sync.png`.
 > - Knižnica AMD dáva polohu v celých stupňoch. Rozdiel dvoch takto zaokrúhlených polôh má aj pri dokonalom
 >   synchronizme RMS asi 0,41° (√(2/12)), takže vlastná chyba sledovania pri 100 ot/min je asi √(0,66² − 0,41²) ≈ 0,5°.
 > - Rozdiel rýchlostí z polohy (okno 50 ms) má priemer 0,00 a RMS 3,2 ot/min, čo je krok 1° za 50 ms (3,3 ot/min).
-> - Rušenie času vzoriek okolo 9–10 s v oboch behoch sa časovo zhoduje s kontrolou dosky 2 cez SSH, ktoré ide cez
->   dosku 1 po TSN kábli.
+> - Rušenie času vzoriek okolo 9–10 s v oboch behoch spôsobilo prihlásenie cez SSH počas behu. Overené so simulovanými
+>   motormi (`reports/data/sshtest_*`): každé SSH prihlásenie dá na doske, kde beží `sshd` (pri `ssh kria2` aj na
+>   doske 1 ako prestupnej), asi 1 s s 9 až 14 vzorkami oneskorenými o 0,2–0,5 ms; bez SSH je to 0 až 2 za sekundu.
+>   **Merania preto spúšťaj na pozadí (`nohup setsid ...`) a počas behu sa na dosky neprihlasuj**, výsledky si stiahni
+>   až po skončení.
 
 ---
 
