@@ -786,20 +786,28 @@ python tools/build_cogging_table.py ramp360_kfc010.csv --out config/cogging_boar
 ./scripts/run_position_test.sh --steps 360:10,0:10 --ramp-dps 45 --kfc 0.11 --cog config/cogging_board1.csv --rt --out ramp360_cog.csv
 ```
 
-V configu: `[receiver.voltage_pd] cogging_table = "config/cogging_board1.csv"`, `cogging_gain = 1.0` (predvolené
-hodnoty v kóde sú vypnuté, `board2_loopback_real.toml` ich zapína spolu s `kfc_v = 0.11`). Hodnoty sú orezané na polovicu limitu výstupu. `config/cogging_board1.csv` je z motora dosky 1 testovaného
-4. 11. 2026 (trenie 0,114 V, cogging −0,16 až +0,21 V, 12 periód). Tabuľka platí, len kým knižnica hlási rovnaký
-absolútny uhol; po reštarte dosky to treba overiť novou rampou a porovnaním tabuliek.
+V configu: `[receiver.voltage_pd] cogging_table = "config/cogging_boardN.csv"`, `cogging_gain = 1.0` (predvolené
+hodnoty v kóde sú vypnuté). Hodnoty sú orezané na polovicu limitu výstupu. Tabuľka patrí jednému konkrétnemu motoru
+a platí, len kým knižnica hlási rovnaký absolútny uhol; po reštarte dosky to treba overiť novou rampou a porovnaním tabuliek.
 
-Motor dosky 2 má vlastnú tabuľku `config/cogging_board2.csv` (20. 12. 2026, rovnaký postup, `--cog-gain 0`, aby
-config `board2_loopback_real.toml` nepridal tabuľku dosky 1): trenie 0,114 V, cogging −0,160 až +0,208 V. Tabuľka je
-takmer zhodná s tabuľkou dosky 1 (korelácia 0,998, najväčší rozdiel 0,029 V). Oba motory sú rovnakého typu a knižnica
-udáva uhol voči magnetom rotora, takže cogging vychádza na rovnakých uhloch. Rampa na motore dosky 2: bez tabuľky
-RMS 2,96°, max 8,4°; s tabuľkou a `kfc 0,11` RMS 0,75°, p95 1,3°, max 3,0°. Zapína ju `config/board2.toml`.
+Tabuľky oboch motorov (20. 12. 2026, rampa 360° pri 45°/s, `--kfc 0.10 --cog-gain 0`, aby config nepridal inú tabuľku):
+
+| | doska 1, `cogging_board1.csv` | doska 2, `cogging_board2.csv` |
+|---|---|---|
+| trenie (odporúčané `kfc_v`) | 0,156 V | 0,114 V |
+| cogging | −0,176 až +0,148 V | −0,160 až +0,208 V |
+| rampa bez tabuľky: RMS / p95 / max | 2,65° / 5,3° / 7,5° | 2,96° / 5,7° / 8,4° |
+| rampa s vlastnou tabuľkou: RMS / p95 / max | 0,85° / 1,6° / 3,3° (`kfc 0,156`) | 0,75° / 1,3° / 3,0° (`kfc 0,11`) |
+
+Motor, na ktorom sa v októbri a novembri ladilo (Ka, `voltage_pd`, `voltage_pi`, tabuľka zo 4. 11.), je od 20. 12. 2026
+pripojený k doske 2. Jeho dnešná tabuľka sa s novembrovou zhoduje (korelácia 0,998), kým motor dosky 1 má s ňou koreláciu
+−0,03 a novembrová tabuľka mu chybu rampy zhoršila na RMS 3,52°. Novembrová tabuľka zostala v histórii gitu ako
+`config/cogging_board1.csv` pred 20. 12. 2026.
 
 ```bash
-./scripts/run_position_test.sh --steps 360:10,0:10 --ramp-dps 45 --kfc 0.10 --cog-gain 0 --rt --out cog2_ramp360_kfc010.csv
-python tools/build_cogging_table.py cog2_ramp360_kfc010.csv --out config/cogging_board2.csv --plot
+./scripts/run_position_test.sh --steps 360:10,0:10 --ramp-dps 45 --kfc 0.10 --cog-gain 0 --rt --out ramp360.csv
+python tools/build_cogging_table.py ramp360.csv --out config/cogging_board1.csv --plot      # na doske 2: cogging_board2.csv
+./scripts/run_position_test.sh --steps 360:10,0:10 --ramp-dps 45 --kfc 0.156 --cog config/cogging_board1.csv --rt --out ramp360_cog.csv
 ```
 
 ---

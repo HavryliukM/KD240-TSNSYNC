@@ -11,7 +11,7 @@ module = "py_foc_motor_ctrl"  # py_foc_motor_ctrl (alebo prazdne "" pre autodete
 config_path = "config/anaheim_torque.config"  # moment startuje z 0 A a rampa nebrzdi regulator (relativne k projektu)
 
 [safety]
-ka_rad_s2_per_a = 1177       # priemer 5 merani 29. 10. 2026 na doske 1 (1164 az 1192, trenie 22 az 32 rad/s^2), tools/measure_ka.py
+ka_rad_s2_per_a = 1177       # priemer 5 merani 29. 10. 2026 na tomto motore, vtedy na doske 1 (1164 az 1192), tools/measure_ka.py
 
 [receiver]
 rate_hz = 200
@@ -33,10 +33,10 @@ kff_v_per_dps = 0.00037
 i_limit_v = 0.3
 voltage_limit_v = 1.0
 slew_v_s = 100
-# Zisky aj kompenzacia su odladene na motore dosky 1 (4. 11. 2026, rovnaky typ motora): pomala rampa
+# Zisky aj kompenzacia su odladene na tomto motore, vtedy pripojenom k doske 1 (4. 11. 2026): pomala rampa
 # RMS 3.4 -> 0.6 deg, skok 45 deg prekmit 8.9 -> 2.2 %, ustalenie 1.27 s -> 0.13 s.
 # Tabulka coggingu z motora dosky 2 (20. 12. 2026, rampa 360 deg pri 45 deg/s): trenie 0.114 V, cogging
-# -0.160 az +0.208 V, takmer zhodna s tabulkou dosky 1 (korelacia 0.998). Rampa RMS 2.96 -> 0.75 deg,
+# -0.160 az +0.208 V, zhodna s novembrovou tabulkou tohto motora (korelacia 0.998). Rampa RMS 2.96 -> 0.75 deg,
 # max 8.4 -> 3.0 deg.
 kfc_v = 0.11
 cogging_table = "config/cogging_board2.csv"

@@ -11,7 +11,8 @@ backend = "foc_lib"          # pouziva motorovu kniznicu AMD
 module = "py_foc_motor_ctrl"  # py_foc_motor_ctrl (alebo prazdne "" pre autodetekciu)
 
 [safety]
-ka_rad_s2_per_a = 1177       # priemer 5 merani 29. 10. 2026 na doske 1 (1164 az 1192, trenie 22 az 32 rad/s^2), tools/measure_ka.py
+ka_rad_s2_per_a = 1177       # 29. 10. 2026 (1164 az 1192), tools/measure_ka.py. Meral sa motor, ktory je od 20. 12. 2026
+                             # na doske 2; tento motor je rovnakeho typu, vlastne Ka zatial nema
 
 [sender]
 mode = "voltage_pi"          # vlastny regulator rychlosti cez napatie ([speed_pi]); rezim Speed kniznice ma
@@ -22,6 +23,8 @@ max_rpm = 500                # napatie je obmedzene na 1,5 V (asi 620 ot/min); r
 ramp_rpm_s = 500
 
 [speed_pi]
-# Zisky aj tabulka coggingu su z motora dosky 1 (merania 4. 11. 2026, rovnake ako config/board1_loopback.toml).
+# Zisky su z modelu motora (4. 11. 2026, rovnaky typ). Tabulka coggingu a trenie su z tohto motora
+# (20. 12. 2026, rampa 360 deg: RMS 2.65 -> 0.85 deg). Novembrova tabulka patrila motoru, ktory je teraz na doske 2.
+kfc_v = 0.156
 cogging_table = "config/cogging_board1.csv"
 log_path = ""

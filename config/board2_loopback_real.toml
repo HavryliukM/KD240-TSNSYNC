@@ -35,7 +35,9 @@ voltage_limit_v = 0.8
 slew_v_s = 100
 # Kompenzacia trenia a coggingu (4. 11. 2026): pozri config/board2.toml
 kfc_v = 0.11
-cogging_table = "config/cogging_board1.csv"
+# Motor, na ktorom sa 29. 10. a 4. 11. 2026 ladil polohovy regulator, je od 20. 12. 2026 na doske 2.
+# Na doske 1: run_position_test.sh ... --kfc 0.156 --cog config/cogging_board1.csv
+cogging_table = "config/cogging_board2.csv"
 cogging_gain = 1.0
 
 [receiver.torque_pd]
