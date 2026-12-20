@@ -57,15 +57,16 @@ Knižnica AMD ponúka režimy Speed, Torque a Open Loop. **Polohový režim nie 
 
 ### Protokol paketu
 
-UDP datagram, port 5005, 28 bajtov, little-endian:
+UDP datagram, port 5005, 36 bajtov, little-endian (verzia 2 od 20. 12. 2026; verzia 1 mala 28 bajtov bez `t_sample_ns`):
 
 | Pole | Typ | Popis |
 |------|-----|-------|
 | `magic` | uint16 | `0x4B54` — ochrana pred cudzími paketmi |
-| `version` | uint8 | `1` |
+| `version` | uint8 | `2` |
 | `flags` | uint8 | bit 0 = VALID, bit 1 = STOP |
 | `seq` | uint32 | poradové číslo paketu |
 | `t_tx_ns` | uint64 | čas odoslania (CLOCK_REALTIME, ns) |
+| `t_sample_ns` | uint64 | čas vzorky, z ktorej je `theta_deg` (CLOCK_REALTIME, ns); 0 = neznámy |
 | `theta_deg` | float64 | rozvinutý uhol motora 1 [°] |
 | `omega_rpm` | float32 | rýchlosť motora 1 [rpm] |
 
@@ -583,6 +584,48 @@ quit                   # ukončí sender (pošle STOP receiveru)
 > motor 2 voči motoru 1 neuteká. Žiadny FAULT. V behu 1 spadol PTP na doske 2 pri skončení receivera (zápis CSV na
 > jadre 0, pozri `timing.try_realtime`); v behu 2 už RT procesy bežia mimo jadra 0 a PTP nespadol ani raz.
 
+### Synchronizované vzorkovanie oboch pohonov
+
+Obe dosky čítajú polohu a rýchlosť svojho motora každých 0,5 ms (2 kHz) v tých istých okamihoch. Vzorka číslo k padne
+na čas k · 0,5 ms hodín CLOCK_REALTIME, ktoré sú cez PTP (`ptp4l` + `phc2sys`) na oboch doskách rovnaké, takže vzorky
+s rovnakým k sú z toho istého okamihu a dajú sa priamo porovnať. Riadenie a paket idú každú 10. vzorku (200 Hz),
+receiver riadi o `control_phase_ms = 1.0` neskôr než sender posiela, aby mal čerstvý paket. Paket nesie čas vzorky
+polohy (`t_sample_ns`) a receiver z neho predpovie polohu motora 1 presne na okamih svojej vzorky (`sample_age`).
+
+Nastavenie je už v `config/board1.toml` a `config/board2.toml` (`sample_hz = 2000`, `sync_clock = true`), záznam
+vzoriek zapneš cestou `sample_log_path` v `[sender]` a `[receiver]`. Vyhodnotenie na PC zo záznamov oboch dosiek:
+
+```bash
+python tools/sync_compare.py tx_samples.csv rx_samples.csv --plot
+```
+
+Nástroj spáruje vzorky podľa k a vypíše rozdiel času vzoriek oboch dosiek, oneskorenie vzoriek za mriežkou, chybu
+synchronizmu (poloha motora 2 − poloha motora 1 v tom istom okamihu, po zarovnaní pri štarte) po úsekoch profilu
+a rozdiel rýchlostí. Graf uloží do `<rx>_sync.png`.
+
+> 20. 12. 2026, oba skutočné motory, profil 100 → 200 → −100 → 0 ot/min (61 s, ~121 700 párov vzoriek):
+>
+> | | sync1: vek od prijatia paketu | sync2: vek od vzorky (`sample_age`) |
+> |---|---|---|
+> | rozdiel času vzoriek dosiek: priemer / p95 / max | −6,7 / 22,7 / 561 µs | −5,4 / 20,6 / 494 µs |
+> | vynechané vzorky doska 1 / doska 2 | 57 / 38 | 42 / 35 |
+> | synchronizmus, celý beh: priemer / RMS / max | −0,23° / 1,00° / 5° | +0,02° / 0,86° / 4° |
+> | ustálené 100 ot/min: priemer / RMS | −0,45° / 0,81° | +0,02° / 0,66° |
+> | ustálené 200 ot/min: priemer / RMS | −0,85° / 1,30° | 0,00° / 1,03° |
+> | ustálené −100 ot/min: priemer / RMS | +0,36° / 0,75° | −0,01° / 0,67° |
+> | rozbehy a zmeny rýchlosti: RMS / max | 1,86° / 4° | 1,96° / 4° |
+> | pakety / stratené | 12 175 / 0 | 12 173 / 0 |
+>
+> - V sync1 motor 2 sústavne zaostával o ~0,7 ms (pri 200 ot/min je to 0,85°), hoci regulátor držal priemernú
+>   chybu voči svojej referencii na nule (±0,01°). Referencia sa predpovedala len o vek od prijatia paketu
+>   (0,3–0,5 ms), chýbal čas sendera od čítania polohy po odoslanie a cesta sieťou. Log receivera to neukáže,
+>   odhalilo to až porovnanie vzoriek z toho istého okamihu.
+> - Knižnica AMD dáva polohu v celých stupňoch. Rozdiel dvoch takto zaokrúhlených polôh má aj pri dokonalom
+>   synchronizme RMS asi 0,41° (√(2/12)), takže vlastná chyba sledovania pri 100 ot/min je asi √(0,66² − 0,41²) ≈ 0,5°.
+> - Rozdiel rýchlostí z polohy (okno 50 ms) má priemer 0,00 a RMS 3,2 ot/min, čo je krok 1° za 50 ms (3,3 ot/min).
+> - Rušenie času vzoriek okolo 9–10 s v oboch behoch sa časovo zhoduje s kontrolou dosky 2 cez SSH, ktoré ide cez
+>   dosku 1 po TSN kábli.
+
 ---
 
 ## Príkazy počas behu
@@ -645,6 +688,9 @@ backend = "sim"              # sim | foc_lib | iio_readonly
 rate_hz = 200
 max_rpm = 1000               # bezpečnostný limit
 ramp_rpm_s = 500                # max. zrychlenie ziadanej rychlosti [rpm/s], 0 = bez rampy (skok nezhodi sledovanie)
+sample_hz = 2000             # synchronizované vzorkovanie (násobok rate_hz), 0 = vzorka len s riadením
+sync_clock = true            # mriežka vzoriek na CLOCK_REALTIME (PTP + phc2sys na oboch doskách)
+sample_log_path = ""         # záznam všetkých vzoriek pre tools/sync_compare.py
 
 [receiver]
 rate_hz = 200
@@ -653,6 +699,11 @@ direction = 1                # +1 rovnaký smer, -1 opačný
 ratio = 1.0                  # elektronický prevod
 max_error_deg = 60           # nad touto chybou → FAULT
 mode = "voltage_pd"          # voltage_pd (na doske) | torque_pd | speed_p
+sample_hz = 2000             # ako v [sender]
+sync_clock = true
+control_phase_ms = 1.0       # riadenie o 1 ms neskôr než sender posiela (čerstvý paket)
+sample_age = true            # vek polohy motora 1 od času jej vzorky (t_sample_ns), nie od prijatia paketu
+sample_log_path = ""
 
 [receiver.voltage_pd]        # výstup regulátora je napätie [V] (open-loop Vq knižnice AMD), odladené na doske
 kp_v_per_deg = 0.028
