@@ -76,7 +76,7 @@ class CoggingTests(unittest.TestCase):
 
     def test_receiver_loop_with_compensation_from_config(self):
         from kd240sync.demo import run_demo
-        table = os.path.join(os.path.dirname(__file__), "..", "config", "cogging_board2.csv")
+        table = os.path.join(os.path.dirname(__file__), "..", "config", "cogging_board1.csv")
         vp = {"kfc_v": 0.11, "cogging_table": os.path.abspath(table)}
         r = run_demo(duration_s=6.0, overrides={"receiver": {"mode": "voltage_pd", "voltage_pd": vp}})["receiver"]
         self.assertEqual(r["fault"], "")

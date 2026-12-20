@@ -1,12 +1,18 @@
-# DOSKA 1, test prenosu bez riadenia motora: poloha z enkodera (IIO sysfs), motor otacas rukou.
-# Najprv over tools/check_encoder.py, ze sa hodnota meni.
+# DOSKA 1, test prenosu bez riadenia motora: motor otacas rukou, sender len cita polohu cez kniznicu AMD.
+# Rezim "library" s nulovymi otackami motor nikdy neprikazuje (open() ho da do kModeOff), hriadel je volny.
+# Nepis prikazy "rpm", tie by motor roztocili. Spustenie: scripts/run_sender.sh config/board1_handturn.toml
 [network]
 bind_ip = "111.222.0.10"
 peer_ip = "111.222.0.20"
 port = 5005
 
 [motor]
-backend = "iio_readonly"
+backend = "foc_lib"
+[motor.foc_lib]
+module = "py_foc_motor_ctrl"
 
 [sender]
+mode = "library"
 rate_hz = 200
+initial_rpm = 0
+max_rpm = 2000               # poistka prekrocenia rychlosti az nad 2500 ot/min, rucne otacanie ju nespusti

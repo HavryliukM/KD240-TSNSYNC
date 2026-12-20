@@ -414,6 +414,25 @@ Demo spustí rýchlostnú sekvenciu 300 rpm → −200 rpm → 0 rpm a vypisuje 
 > [!IMPORTANT]
 > Vyžaduje dve dosky s načítaným firmvérom a ethernetový kábel medzi portami J25B.
 
+### Po každom štarte: `scripts/tsn_up.sh`
+
+Skript urobí kroky 1 až 3 nižšie naraz: načíta firmvér, vypne DHCP NetworkManagera na TSN portoch, spustí `net_setup.sh`, doplní VLAN 20 na port s káblom a spustí `ptp4l` a `phc2sys -a -rr`. Najprv doska 1, potom doska 2:
+
+```bash
+scripts/tsn_up.sh 1      # doska 1 (sender, PTP grandmaster, systémový čas z NTP)
+scripts/tsn_up.sh 2      # doska 2 (receiver, PTP slave, systémový čas z PTP, NTP vypnuté)
+```
+
+`phc2sys` na doske 1 nastavuje PTP hodiny podľa systémového času, na doske 2 systémový čas podľa PTP hodín. Obe dosky tak majú rovnaký `CLOCK_REALTIME`, z ktorého receiver počíta jednosmerné oneskorenie (`lat_ms`).
+
+Prečo nestačí samotný postup od AMD (overené 20. 12. 2026):
+
+- Port J25B je v Linuxe `eth2` (port prepínača `swp2`). `net_setup.sh` pridá do VLAN 20 len `swp0` (ep) a `swp1` (`eth1`), preto cez J25B prejdú len netagované rámce a ping na `ep.20` nefunguje. Skript pridá `swp2` do VLAN 20.
+- `start_ptp.sh` spúšťa `ptp4l` napevno na `eth1`. Skript ho spustí na porte s linkou. `eth1` aj `eth2` majú hardvérové časové značky na spoločných hodinách `/dev/ptp1`.
+- NetworkManager po načítaní firmvéru skúša DHCP na `ep`, `eth1`, `eth2`. Skript ich zapíše ako nespravované (`/etc/NetworkManager/conf.d/90-tsn-unmanaged.conf`).
+
+Namerané po nastavení: ping cez `ep.20` RTT asi 0,4 ms, PTP slave po ustálení `rms` 5 až 7 ns (max asi 11 ns), oneskorenie linky 303 ns.
+
 ### 1. Nastavenie VLAN a IP adries
 
 Doska 1:
@@ -464,8 +483,8 @@ Vo výpise by mala byť VLAN 20 a priorita `p 4`.
 ### Kontrolný zoznam TSN
 
 - [ ] Obe dosky majú firmvér, rozhrania `ep`, `eth1`, `eth2`
-- [ ] `net_setup.sh` prebehol, `ping 111.222.0.20` funguje
-- [ ] `start_ptp.sh` hlási úspech na oboch stranách
+- [ ] `tsn_up.sh` prebehol na oboch doskách, `ping 111.222.0.20` funguje
+- [ ] Slave vypisuje v `~/.local/log/ptplog` `rms` v jednotkách ns
 - [ ] `tcpdump` ukazuje VLAN 20 a prioritu 4
 - [ ] Po `net_setup.sh` stále funguje enkodér a dashboard
 - [ ] Test prenosu s ručným otáčaním beží bez strát
@@ -706,7 +725,7 @@ python tools/plot_step_response.py spd_pi.csv       # na PC: metriky + graf rýc
 > z modelu motora (kff = 1/450 V na ot/min, trenie 0,11 V) plus PI so ziskami z modelu (kp 0,004, ki 0,067).
 >
 > Vlastný PI na doske (skoky 0 → 200 → 400 → 0 ot/min, 2 kHz, 1 beh): s integráciou len pri chybe do 30 ot/min
-> a tabuľkou coggingu (`--cog config/cogging_board2.csv`) nábeh 40 až 42 ms, prekmit 3,2 až 4,9 %, ustálenie do
+> a tabuľkou coggingu (`--cog config/cogging_board1.csv`) nábeh 40 až 42 ms, prekmit 3,2 až 4,9 %, ustálenie do
 > ±10 ot/min 58 až 60 ms, trvalá odchýlka 0. Bez tabuľky trvá ustálenie do 2 s (kolísanie od coggingu), bez
 > podmienenej integrácie je prekmit 11 až 25 %.
 >
@@ -761,14 +780,15 @@ Kompenzácia coggingu: tabuľka napätia podľa absolútneho uhla z rampy cez ce
 smerov vyruší trenie, polovica rozdielu je odhad trenia (odporúčané `kfc_v`):
 
 ```bash
-python tools/build_cogging_table.py ramp360_kfc010.csv --out config/cogging_board2.csv --plot
-./scripts/run_position_test.sh --steps 360:10,0:10 --ramp-dps 45 --kfc 0.11 --cog config/cogging_board2.csv --rt --out ramp360_cog.csv
+python tools/build_cogging_table.py ramp360_kfc010.csv --out config/cogging_board1.csv --plot
+./scripts/run_position_test.sh --steps 360:10,0:10 --ramp-dps 45 --kfc 0.11 --cog config/cogging_board1.csv --rt --out ramp360_cog.csv
 ```
 
-V configu: `[receiver.voltage_pd] cogging_table = "config/cogging_board2.csv"`, `cogging_gain = 1.0` (predvolené
-hodnoty v kóde sú vypnuté, `config/board2.toml` a `board2_loopback_real.toml` ich zapínajú spolu s `kfc_v = 0.11`). Hodnoty sú orezané na polovicu limitu výstupu. `config/cogging_board2.csv` je z motora testovaného
+V configu: `[receiver.voltage_pd] cogging_table = "config/cogging_board1.csv"`, `cogging_gain = 1.0` (predvolené
+hodnoty v kóde sú vypnuté, `board2_loopback_real.toml` ich zapína spolu s `kfc_v = 0.11`). Hodnoty sú orezané na polovicu limitu výstupu. `config/cogging_board1.csv` je z motora dosky 1 testovaného
 4. 11. 2026 (trenie 0,114 V, cogging −0,16 až +0,21 V, 12 periód). Tabuľka platí, len kým knižnica hlási rovnaký
-absolútny uhol; po reštarte dosky to treba overiť novou rampou a porovnaním tabuliek.
+absolútny uhol; po reštarte dosky to treba overiť novou rampou a porovnaním tabuliek. Motor dosky 2 potrebuje
+vlastnú tabuľku `config/cogging_board2.csv`; kým nie je zmeraná, má ju `config/board2.toml` vypnutú.
 
 ---
 

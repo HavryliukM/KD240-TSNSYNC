@@ -22,7 +22,6 @@ max_rpm = 500                # napatie je obmedzene na 1,5 V (asi 620 ot/min); r
 ramp_rpm_s = 500
 
 [speed_pi]
-# Zisky z modelu motora na doske 2 (rovnaky typ motora). Tabulku coggingu treba pre tento motor zmerat
-# (tools/build_cogging_table.py), tabulka z dosky 2 sem nepatri.
-cogging_table = ""
+# Zisky aj tabulka coggingu su z motora dosky 1 (merania 4. 11. 2026, rovnake ako config/board1_loopback.toml).
+cogging_table = "config/cogging_board1.csv"
 log_path = ""

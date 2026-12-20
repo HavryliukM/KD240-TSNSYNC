@@ -4,8 +4,8 @@
 Rampa musi prejst celu otacku hore aj dole, napriklad:
   ./scripts/run_position_test.sh --steps 360:10,0:10 --ramp-dps 45 --kfc 0.10 --rt --out ramp360.csv
 Potom (na PC alebo na doske):
-  python tools/build_cogging_table.py ramp360.csv --out config/cogging_board2.csv
-  python tools/build_cogging_table.py a.csv b.csv --out config/cogging_board2.csv   # priemer viacerych behov
+  python tools/build_cogging_table.py ramp360.csv --out config/cogging_board1.csv
+  python tools/build_cogging_table.py a.csv b.csv --out config/cogging_board1.csv   # priemer viacerych behov
 """
 import argparse
 import os

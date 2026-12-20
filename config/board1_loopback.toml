@@ -20,4 +20,4 @@ ramp_rpm_s = 500
 log_path = "sender_log.csv"
 
 [speed_pi]
-cogging_table = "config/cogging_board2.csv"   # ten isty motor ako pri meraniach 4. 11. 2026
+cogging_table = "config/cogging_board1.csv"   # ten isty motor ako pri meraniach 4. 11. 2026

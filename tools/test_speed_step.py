@@ -8,7 +8,7 @@ Profil: ziadana rychlost [ot/min]:trvanie [s]. Motor musi byt volny.
 
 Pouzitie (na doske):
   ./scripts/run_speed_test.sh --steps 200:2,400:2,0:1.5 --out spd_pi.csv
-  ./scripts/run_speed_test.sh --steps 200:2,400:2,0:1.5 --cog config/cogging_board2.csv --repeat 3 --out spd.csv
+  ./scripts/run_speed_test.sh --steps 200:2,400:2,0:1.5 --cog config/cogging_board1.csv --repeat 3 --out spd.csv
   ./scripts/run_speed_test.sh --mode library --steps 300:2,600:2,0:1.5 --dbg-div 10 --out spd_lib.csv
   python3 tools/test_speed_step.py --backend sim --steps 300:1,0:1
 Vyhodnotenie na PC: python tools/plot_step_response.py spd.csv

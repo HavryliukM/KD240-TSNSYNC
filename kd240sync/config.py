@@ -76,7 +76,7 @@ DEFAULTS = {
         "voltage_limit_v": 1.5,       # strop adaptera kniznice (FocLibMotor.MAX_VOLTAGE_V), ~620 ot/min
         "slew_v_s": 100.0,
         "speed_filter_s": 0.002,      # klzavy priemer rychlosti pre regulator (odhad v kniznici sumi)
-        "cogging_table": "",          # volitelne ta ista tabulka ako pri polohe (config/cogging_board2.csv)
+        "cogging_table": "",          # volitelne ta ista tabulka ako pri polohe (config/cogging_board1.csv)
     },
     "receiver": {
         "rate_hz": 200.0,
