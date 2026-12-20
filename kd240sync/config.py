@@ -121,6 +121,9 @@ DEFAULTS = {
                        # kompenzacia sucheho trenia v smere ziadanej rychlosti [V], 0 = vypnute;
                        # namerane 4. 11. 2026 pri 7.5 rpm asi 0.13 V. Plny ucinok od fc_w0_dps [deg/s].
                        "kfc_v": 0.0, "fc_w0_dps": 10.0,
+                       # priama vazba na zrychlenie rampy sendera (paket alpha_rpm_s) [V na deg/s^2], 0 = vypnute;
+                       # z modelu motora tau * kff = 0.06 s * 0.00037 = 2.2e-5
+                       "kaff_v_per_dps2": 0.0,
                        # tabulka coggingu (tools/build_cogging_table.py), "" = vypnute; gain na postupne zapnutie
                        "cogging_table": "", "cogging_gain": 1.0},
         "speed_p": {"kp_rpm_per_deg": 5.0, "max_rpm": 1500.0},

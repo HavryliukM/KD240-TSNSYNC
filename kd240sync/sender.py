@@ -89,6 +89,7 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
                 if kind == "rpm":
                     rpm_set = _clamp_rpm(val, sc, quiet)
                     ramp.set_target(rpm_set)
+            ramp_prev = ramp.value
             if pi is None and ramp.value != ramp.target:
                 motor.set_speed_rpm(ramp.update(period))
             rpm = guard.update(time.monotonic(), ms.speed_rpm, theta)
@@ -100,8 +101,9 @@ def run(cfg, motor, sock, stop_event, commands=None, quiet=False) -> dict:
             if pi is not None:
                 out = pi.update(ramp.update(period), rpm, period, cog(ms.theta_deg) if cog else 0.0)
                 motor.set_voltage_v(out)
+            alpha = (ramp.value - ramp_prev) / period                  # zrychlenie rampy [rpm/s]
             pkt = protocol.Packet(seq, time.time_ns(), theta, rpm,     # cas odoslania (lat_ms receivera)
-                                  protocol.FLAG_VALID, t_ns)             # a cas vzorky polohy theta
+                                  protocol.FLAG_VALID, t_ns, alpha)      # a cas vzorky polohy theta
             sock.sendto(protocol.pack(pkt), peer)
             seq += 1
             if sc.log_path:

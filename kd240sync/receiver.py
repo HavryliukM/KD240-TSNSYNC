@@ -102,7 +102,7 @@ def make_controller(rc, sc=None):
         # trenie nesmie zabrat viac nez polovicu rozsahu vystupu, inak by spatna vazba nemala rezervu
         kfc = max(0.0, min(float(v.kfc_v), 0.5 * limit))
         return TorquePD(kp, kd, ki, limit, slew, v.i_limit_v, v.deadband_deg, kff=v.kff_v_per_dps,
-                        kfc=kfc, fc_w0_dps=v.fc_w0_dps)
+                        kfc=kfc, fc_w0_dps=v.fc_w0_dps, kaff=v.kaff_v_per_dps2)
     if rc.mode == "speed_p":
         s = rc.speed_p
         return SpeedP(s.kp_rpm_per_deg, s.max_rpm)
@@ -201,10 +201,11 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
                 print("[receiver] RUN (zarovnane)", flush=True)
         ref = off_local + sign * ratio * (remote - off_remote)
         w_ref = sign * ratio * pkt.omega_rpm * 6.0
+        a_ref = sign * ratio * pkt.alpha_rpm_s * 6.0
         err = ref - local
         if torque_mode:
             out = ctrl.update(err, w_ref - rpm * 6.0, dt, w_ref,
-                              cog(ms.theta_deg) if cog else 0.0)
+                              cog(ms.theta_deg) if cog else 0.0, a_ref)
         else:
             out = ctrl.update(err, w_ref, dt)
         reason = sup.check(now / 1e9, err, out, getattr(ctrl, "limit", 0.0), rpm)

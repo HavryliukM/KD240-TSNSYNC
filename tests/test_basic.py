@@ -7,15 +7,16 @@ from kd240sync.controller import TorquePD
 
 class ProtocolTests(unittest.TestCase):
     def test_size(self):
-        self.assertEqual(protocol.SIZE, 36)
+        self.assertEqual(protocol.SIZE, 40)
 
     def test_roundtrip(self):
         p = protocol.Packet(seq=7, t_tx_ns=123456789, theta_deg=1234.5, omega_rpm=-300.25,
-                            flags=protocol.FLAG_VALID, t_sample_ns=123000000)
+                            flags=protocol.FLAG_VALID, t_sample_ns=123000000, alpha_rpm_s=-500.0)
         q = protocol.unpack(protocol.pack(p))
         self.assertEqual(q.seq, 7)
         self.assertEqual(q.t_tx_ns, 123456789)
         self.assertEqual(q.t_sample_ns, 123000000)
+        self.assertAlmostEqual(q.alpha_rpm_s, -500.0)
         self.assertAlmostEqual(q.theta_deg, 1234.5)
         self.assertAlmostEqual(q.omega_rpm, -300.25, places=2)
         self.assertFalse(q.stop)
@@ -76,6 +77,15 @@ class ControllerTests(unittest.TestCase):
         self.assertGreater(c.update(10.0, 0.0, 0.01), 0)
         c.reset()
         self.assertLess(c.update(-10.0, 0.0, 0.01), 0)
+
+
+
+class AccelFeedforwardTests(unittest.TestCase):
+    def test_kaff_adds_accel_term(self):
+        c = TorquePD(0.0, 0.0, limit_a=1.0, slew_a_s=1e6, kaff=2.2e-5)
+        self.assertAlmostEqual(c.update(0.0, 0.0, 0.005, 0.0, 0.0, 3000.0), 0.066)
+        c0 = TorquePD(0.0, 0.0, limit_a=1.0, slew_a_s=1e6)
+        self.assertEqual(c0.update(0.0, 0.0, 0.005, 0.0, 0.0, 3000.0), 0.0)
 
 
 if __name__ == "__main__":

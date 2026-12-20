@@ -8,8 +8,11 @@ def _clamp(x, lo, hi):
 class TorquePD:
     """Polohovy PD(I) regulator s vystupom = moment (prud v A).
 
-    u = kp*e + kd*(w_ref - w) + kff*w_ref + kfc*clamp(w_ref/fc_w0, -1, 1) + integral(ki*e),
+    u = kp*e + kd*(w_ref - w) + kff*w_ref + kaff*a_ref + kfc*clamp(w_ref/fc_w0, -1, 1) + integral(ki*e),
     s limitom a obmedzenim rychlosti zmeny.
+
+    kaff je priama vazba na zrychlenie: pre motor ako clanok 1. radu (napatie -> rychlost, Kv, tau) je
+    kaff = tau * kff. Bez nej motor pri rampe zaostava o a_ref * kaff / kp (20. 12. 2026: 2 az 3 deg pri 3000 deg/s^2).
 
     kfc je kompenzacia suchého trenia v smere ziadanej rychlosti (namerane 4. 11. 2026 asi 0.13 V).
     Linearny prechod do fc_w0 [deg/s] zabrani preklapaniu +-kfc pri w_ref blizko nuly.
@@ -18,8 +21,9 @@ class TorquePD:
     """
 
     def __init__(self, kp, kd, ki=0.0, limit_a=0.3, slew_a_s=50.0, i_limit_a=0.05, deadband_deg=0.0,
-                 kff=0.0, kfc=0.0, fc_w0_dps=10.0):
+                 kff=0.0, kfc=0.0, fc_w0_dps=10.0, kaff=0.0):
         self.kp, self.kd, self.ki, self.kff = kp, kd, ki, kff
+        self.kaff = float(kaff)
         self.kfc, self.fc_w0 = float(kfc), max(1e-6, float(fc_w0_dps))
         self.deadband = float(deadband_deg)
         self.limit, self.slew, self.i_limit = limit_a, slew_a_s, i_limit_a
@@ -29,8 +33,9 @@ class TorquePD:
         self.integ = 0.0
         self.out = 0.0
 
-    def update(self, e_deg, w_err_dps, dt, w_ref_dps=0.0, u_ff=0.0):
-        """u_ff = dalsi dopredny clen vo vystupnych jednotkach (napr. tabulka coggingu podla uhla)."""
+    def update(self, e_deg, w_err_dps, dt, w_ref_dps=0.0, u_ff=0.0, a_ref_dps2=0.0):
+        """u_ff = dalsi dopredny clen vo vystupnych jednotkach (napr. tabulka coggingu podla uhla),
+        a_ref_dps2 = ziadane zrychlenie [deg/s^2] pre clen kaff."""
         # mala mrtva zona okolo nuly: kvantovanie enkodera by inak v kluzi vyrabalo
         # trvale mikro-kmity momentu (motor sa 'chvie' na -0.1 rpm)
         e_raw = e_deg
@@ -38,7 +43,7 @@ class TorquePD:
             e_deg -= max(-self.deadband, min(self.deadband, e_deg))
             if e_deg == 0.0 and abs(w_err_dps) < 1.0:
                 w_err_dps = 0.0
-        u = self.kp * e_deg + self.kd * w_err_dps + self.kff * w_ref_dps + u_ff
+        u = self.kp * e_deg + self.kd * w_err_dps + self.kff * w_ref_dps + self.kaff * a_ref_dps2 + u_ff
         if self.kfc:
             u += self.kfc * _clamp(w_ref_dps / self.fc_w0, -1.0, 1.0)
         if self.ki:
