@@ -18,9 +18,9 @@
 set -e
 
 case "$1" in
-  1) NS=-b1; PTPOPT="-m -f /usr/bin/ptp4l_master.conf"; PEER=111.222.0.20 ;;
+  1) NS=-b1; CONF=/usr/bin/ptp4l_master.conf; PTPOPT="-m"; PEER=111.222.0.20 ;;
   # slave skoci namiesto pomaleho dobiehania, ak sa cas mastra zmeni o viac nez 1 ms (napr. restart dosky 1)
-  2) NS=-b2; PTPOPT="-s -m -f /usr/bin/ptp4l_slave.conf --step_threshold=0.001"; PEER=111.222.0.10 ;;
+  2) NS=-b2; CONF=/usr/bin/ptp4l_slave.conf; PTPOPT="-s -m --step_threshold=0.001"; PEER=111.222.0.10 ;;
   *) echo "Pouzitie: $0 1|2   (1 = sender a PTP master, 2 = receiver a PTP slave)"; exit 1 ;;
 esac
 sudo -v
@@ -70,10 +70,12 @@ if [ "$1" = 2 ]; then
   # systemovy cas dosky 2 riadi phc2sys z PTP, NTP (systemd-timesyncd) by s nim bojoval
   sudo timedatectl set-ntp false
 fi
-sudo bash -c "nohup ptp4l -P -2 -H -i $PORT $PTPOPT > $LOGDIR/ptplog 2>&1 &"
+sudo bash -c "nohup ptp4l -P -2 -H -i $PORT -f $CONF $PTPOPT > $LOGDIR/ptplog 2>&1 &"
 sleep 2
 pgrep -x ptp4l >/dev/null || { echo "CHYBA: ptp4l nebezi, pozri $LOGDIR/ptplog"; exit 1; }
-sudo bash -c "nohup phc2sys -a -rr -S 0.001 -m > $LOGDIR/phc2syslog 2>&1 &"
+# -f: ten isty config ako ptp4l (transportSpecific 1, gPTP), inak ptp4l ignoruje spravy phc2sys
+# a phc2sys donekonecna vypisuje "Waiting for ptp4l..."
+sudo bash -c "nohup phc2sys -a -rr -S 0.001 -m -f $CONF > $LOGDIR/phc2syslog 2>&1 &"
 sleep 1
 pgrep -x phc2sys >/dev/null || { echo "CHYBA: phc2sys nebezi, pozri $LOGDIR/phc2syslog"; exit 1; }
 echo "ptp4l a phc2sys bezia, logy $LOGDIR/ptplog a $LOGDIR/phc2syslog"
