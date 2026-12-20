@@ -69,6 +69,12 @@ echo "== TSN port: $PORT"
 if [ "$PORT" = eth2 ]; then
   sudo switch_prog vlanm -a swp2 -v 20 >/dev/null
 fi
+# Vsetka prevadzka z dosky 1 do VLAN 20 s PCP 4 (ST): best effort (PCP 0) do koncoveho bodu prijimajucej dosky
+# zahadzuje aj riadiace ST ramce, uz od 50 Mbit/s 8 %, pri 280 Mbit/s 37 az 47 % (20. 12. 2026, README "Zatazovy test").
+# net_setup.sh -b1 mapuje len prioritu 0; tu aj ostatne.
+if [ "$1" = 1 ]; then
+  sudo ip link set ep.20 type vlan egress-qos-map 0:4 1:4 2:4 3:4 4:4 5:4 6:4 7:4
+fi
 
 echo "== ptp4l a phc2sys na $PORT"
 OWNER="${SUDO_USER:-$USER}"

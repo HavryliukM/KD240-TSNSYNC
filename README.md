@@ -990,9 +990,22 @@ Qbv na výstupnom porte `eth2` dosky 1 (cyklus 1 ms zarovnaný na sekundu PTP, 5
 >   `rxq1` (L2) straty nespôsobí, takže výstup dosky 1, oba prepínače aj linka sú v poriadku. Straty sú už pri
 >   50 Mbit/s. Pravdepodobne sa pri spracovaní kanála best effort zastaví spoločný prúd MCDMA (koncový bod je
 >   store-and-forward) a prichádzajúce ST rámce sa nezmestia. Veľkosť kruhov ovládač meniť nedovolí (`ethtool -g`).
-> - Pri ~280 Mbit/s sú výpadky 55 až 70 ms dlhšie než `timeout_ms = 50`: skutočný motor dosky 2 by sa uvoľnil.
+> - Pri ~280 Mbit/s sú výpadky 55 až 70 ms dlhšie než `timeout_ms = 50`, takže sa skutočný motor dosky 2 uvoľní.
 >   **Do koncového bodu prijímajúcej dosky preto počas riadenia nesmie ísť best-effort prevádzka**, alebo musí mať
 >   PCP 4. Qbv na výstupe dosky 1 straty zmenší (best effort prichádza len v polovici cyklu), ale za cenu latencie ~1,1 ms.
+> - **Oprava (v `scripts/tsn_up.sh 1`):** doska 1 posiela do VLAN 20 všetko s PCP 4
+>   (`ip link set ep.20 type vlan egress-qos-map 0:4 1:4 ... 7:4`). Overené so skutočnými motormi, profil
+>   100 → 200 → −100 → 0 ot/min, záťaž ~268 Mbit/s so `SO_PRIORITY 1` počas 30 s:
+>
+>   | | M1: bez opravy | M2: s opravou |
+>   |---|---|---|
+>   | stratené riadiace pakety počas záťaže | 2 306 (41 %) | 6 (0,1 %, ako bez záťaže) |
+>   | uvoľnenie motora 2 (výpadok > 50 ms) | 2× (vzájomný uhol sa posunul o −0,6°) | 0× |
+>   | synchronizmus, celý beh: RMS / max | 0,90° / 4,6° | 0,83° / 5,0° |
+>   | ustálené 100 / 200 / −100 ot/min: RMS | 0,70 / 1,22 / 0,73° | 0,64 / 1,02 / 0,66° |
+>
+>   S opravou je synchronizmus pod záťažou rovnaký ako bez nej (sync3: 0,77°, ustálené 0,66 / 0,99 / 0,65°).
+>   Nevýhoda: na doske 1 sa prevádzka do VLAN 20 už nerozlišuje podľa priority, čo pri dvoch uzloch nevadí.
 > - Nepomohlo: druhý TX DMA kanál na doske 1 (`tc ... flower vlan_prio 4 action skbedit queue_mapping 1`; ovládač
 >   inak posiela všetko cez `txq0`, čo zodpovedá chybe opravenej v ovládači AMD 2026.2 pre rámce s VLAN značkou
 >   v dátach) ani záznamy v CAM prepínačov.
