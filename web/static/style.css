@@ -328,6 +328,11 @@ input[type="range"] { width: 100%; margin: 12px 0 2px; accent-color: var(--text-
 .meas .unit { color: var(--text-3); }
 .facts.net { margin-top: 0; }
 
+/* histogram odchylky */
+.hist-box { margin-top: 12px; }
+.hist-head { display: flex; justify-content: space-between; color: var(--text-2); font-size: 11.5px; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+#histCanvas { display: block; width: 100%; height: 64px; }
+
 /* rozbeh */
 .seg.ramp { display: flex; width: 100%; }
 .seg.ramp button { flex: 1; flex-direction: column; justify-content: center; gap: 0; height: 40px; padding: 0 4px; font-size: 12px; line-height: 1.2; }

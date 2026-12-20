@@ -54,6 +54,7 @@
     wref: { name: "Žiadaná", unit: "ot/min", d: 1, key: "ref", color: "--s-ref", width: 1.5, smooth: false },
     w1: { name: "Motor 1", unit: "ot/min", d: 1, key: "m1", color: "--s-m1", width: 2, smooth: true },
     w2: { name: "Motor 2", unit: "ot/min", d: 1, key: "m2", color: "--s-m2", width: 2, smooth: true },
+    dw: { name: "Rozdiel M2 − M1", unit: "ot/min", d: 1, key: "err", color: "--s-err", width: 2, smooth: false },
     e: { name: "Odchýlka θ₂ − θ₁", unit: "°", d: 2, key: "err", color: "--s-err", width: 2, smooth: true },
     ems: { name: "Motor 2 voči motoru 1", unit: "ms", d: 2, key: "err", color: "--s-err", width: 2, smooth: false },
     lat: { name: "Latencia siete", unit: "ms", d: 3, key: "skew", color: "--s-skew", width: 2, smooth: false },
@@ -62,11 +63,15 @@
     u2: { name: "Vq motor 2", unit: "V", d: 3, key: "m2", color: "--s-m2", width: 2, smooth: true },
   };
   const PANES = [
-    { id: "speed", series: () => ["wref", "w1", "w2"], minSpan: () => 20, zero: false, symmetric: false },
+    { id: "speed", series: () => (S.speedView === "diff" ? ["dw"] : ["wref", "w1", "w2"]),
+      minSpan: () => (S.speedView === "diff" ? 10 : 20), zero: false, symmetric: false,
+      sym: () => S.speedView === "diff", zeroFn: () => S.speedView === "diff" },
     { id: "err", series: () => [S.eunit === "ms" ? "ems" : "e"], minSpan: () => 2, zero: true, symmetric: true },
     { id: "timing", series: () => [S.timing], minSpan: () => (S.timing === "lat" ? 0.2 : 20),
       zero: true, symmetric: false, sym: () => S.timing === "skew" },
-    { id: "volt", series: () => ["u1", "u2"], minSpan: () => 0.2, zero: true, symmetric: false },
+    { id: "volt", series: () => ["u1", "u2"], minSpan: () => 0.2, zero: true, symmetric: false,
+      include: () => voltLimits() },          // limit napatia je vzdy v rozsahu: vidno rezervu
+
   ];
 
   const TX_STATES = {
@@ -231,7 +236,8 @@
     g: 1,
     det: { prev: NaN, start: null, v0: NaN, lastChange: 0, lastValid: -Infinity },
     lastStep: null,
-    history: [],             // poslednych HIST_N vyhodnotenych zmien (najnovsia prva)
+    history: [],
+    speedView: "abs",        // graf otacok: "abs" = zadana a oba motory, "diff" = rozdiel M2 - M1             // poslednych HIST_N vyhodnotenych zmien (najnovsia prva)
     shownStep: null,
     cursors: [],
     hoverX: null,
@@ -246,10 +252,22 @@
     const g = (n) => cs.getPropertyValue(n).trim();
     colors = {
       surface: g("--surface"), grid: g("--grid"), axis: g("--axis"), text: g("--text"),
-      text2: g("--text-2"), text3: g("--text-3"), wash: g("--neutral-wash"),
+      text2: g("--text-2"), text3: g("--text-3"), wash: g("--neutral-wash"), critical: g("--critical"),
     };
     for (const c of Object.values(CH)) if (c.color) c.stroke = g(c.color);
     S.dirty = true;
+  }
+
+  // limity zo stavu dosiek: napatie oboch regulatorov a limit odchylky (porucha)
+  function voltLimits() {
+    const st = S.status;
+    if (!st) return [];
+    const m = Math.max(st.tx.u_limit || 0, st.rx.u_limit || 0);
+    return m > 0 ? [m, -m] : [];
+  }
+  function errLimits() {
+    const m = S.status && S.status.rx.max_error_deg;
+    return m ? [m, -m] : [];
   }
 
   // ---------- data pre jeden snimok ----------
@@ -269,7 +287,11 @@
       get(c) {
         let a = cache.get(c);
         if (a) return a;
-        if (c === "ems") {
+        if (c === "dw") {
+          const a1 = fd.get("w1"), a2 = fd.get("w2");
+          a = scratchArr("dw", Float32Array, n).subarray(0, n);
+          for (let i = 0; i < n; i++) a[i] = a2[i] - a1[i];
+        } else if (c === "ems") {
           const e = fd.get("e");
           const w = movAvg(src.C.w1.subarray(i0, i1), Wdiv, scratchArr("w1div", Float32Array, n).subarray(0, n));
           a = scratchArr("ems", Float32Array, n).subarray(0, n);
@@ -355,7 +377,8 @@
     }
     if (!Number.isFinite(lo)) return null;
     const sym = p.symmetric || (p.sym && p.sym());
-    if (p.zero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+    if (p.zero || (p.zeroFn && p.zeroFn())) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+    if (p.include) for (const v of p.include()) { if (v < lo) lo = v; if (v > hi) hi = v; }
     if (sym) { const a = Math.max(Math.abs(lo), Math.abs(hi)); lo = -a; hi = a; }
     const ms = p.minSpan();
     if (hi - lo < ms) {
@@ -516,6 +539,22 @@
       ctx.fillStyle = colors.wash;
       const ya = yOf(0.5), yb = yOf(-0.5);
       ctx.fillRect(M.L, ya, pw, yb - ya);
+    }
+    const lim = p.id === "volt" ? voltLimits() : p.id === "err" && S.eunit === "deg" ? errLimits() : [];
+    if (lim.length) {
+      ctx.strokeStyle = colors.critical;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([6, 4]);
+      ctx.fillStyle = colors.text2;
+      ctx.textAlign = "right";
+      for (const v of lim) {
+        if (v < lo || v > hi) continue;
+        const y = Math.round(yOf(v)) + 0.5;
+        ctx.beginPath(); ctx.moveTo(M.L, y); ctx.lineTo(M.L + pw, y); ctx.stroke();
+        ctx.textBaseline = v > 0 ? "top" : "bottom";            // popis vo vnutri grafu
+        ctx.fillText(`limit ${fmtSigned(v, p.id === "volt" ? 1 : 0)}${p.id === "volt" ? " V" : "°"}`, M.L + pw - 6, v > 0 ? y + 3 : y - 3);
+      }
+      ctx.setLineDash([]);
     }
     const st = S.mode === "step" ? S.shownStep : null;
     if (st && p.id === "speed") drawStepMarks(ctx, st, xOf, yOf, pw);
@@ -706,11 +745,15 @@
     const e = src.C.e.subarray(i0, i1);
     const w1 = movAvg(src.C.w1.subarray(i0, i1), oddWin(10, hz), scratchArr("st_w1", Float32Array, n).subarray(0, n));
     const k = S.g * 0.006;
-    let en = 0, esq = 0, emax = 0, esum = 0, mn = 0, msum = 0, mmax = 0, wabs = 0;
+    let en = 0, esq = 0, emax = 0, esum = 0, mn = 0, msum = 0, mmax = 0, wabs = 0, in1 = 0;
+    const hist = new Array(HIST.n + 2).fill(0);           // + okrajove kose pod a nad rozsahom
     for (let i = 0; i < n; i++) {
       const v = e[i];
       if (v !== v) continue;
       en++; esq += v * v; esum += v;
+      if (Math.abs(v) <= 1.0) in1++;
+      const b = Math.floor((v - HIST.lo) / HIST.step);
+      hist[b < 0 ? 0 : b >= HIST.n ? HIST.n + 1 : b + 1]++;
       if (Math.abs(v) > emax) emax = Math.abs(v);
       const w = w1[i];
       if (Math.abs(w) >= MIN_RPM_MS) {
@@ -731,16 +774,51 @@
     lat.sort((a, b) => a - b);
     const q = (p) => lat[Math.min(lat.length - 1, Math.floor(p * (lat.length - 1) + 0.5))];
     return {
-      en, erms: en ? Math.sqrt(esq / en) : NaN, emax, emean: en ? esum / en : NaN,
+      en, erms: en ? Math.sqrt(esq / en) : NaN, emax, emean: en ? esum / en : NaN, hist, in1,
       mn, mmean: mn ? msum / mn : NaN, mmax, wmean: mn ? wabs / mn : NaN,
       latN: lat.length, lat50: lat.length ? q(0.5) : NaN, lat99: lat.length ? q(0.99) : NaN, latMax: lat.length ? lat[lat.length - 1] : NaN,
       sn, srms: sn ? Math.sqrt(ssq / sn) : NaN, smax,
     };
   }
 
+  // histogram odchylky polohy v karte Synchronizacia: kose po 0,5 deg od -4 do +4 deg a okrajove
+  const HIST = { lo: -4, step: 0.5, n: 16 };
+  function drawHist(st) {
+    const cv = $("histCanvas"), box = $("histBox");
+    const ok = st && st.en > 20;
+    box.hidden = !ok;
+    if (!ok) return;
+    const r = dpr(), W = cv.clientWidth, H = cv.clientHeight;
+    if (cv.width !== Math.round(W * r) || cv.height !== Math.round(H * r)) { cv.width = Math.round(W * r); cv.height = Math.round(H * r); }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(r, 0, 0, r, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    const nb = HIST.n + 2, gap = 2, B = 14, bw = (W - gap * (nb - 1)) / nb;
+    const max = Math.max(...st.hist);
+    ctx.fillStyle = CH.e.stroke;
+    st.hist.forEach((c, i) => {
+      if (!c) return;
+      const h = Math.max(1, (c / max) * (H - B - 2));
+      const x = i * (bw + gap);
+      ctx.globalAlpha = i === 0 || i === nb - 1 ? 0.5 : 1;     // okrajove kose (mimo ±4°) slabsie
+      ctx.fillRect(x, H - B - h, bw, h);
+    });
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = colors.text2;
+    ctx.font = "10.5px system-ui, 'Segoe UI', sans-serif";
+    ctx.textBaseline = "bottom";
+    ctx.textAlign = "center";
+    for (const v of [-4, -2, 0, 2, 4]) {
+      const x = (1 + (v - HIST.lo) / HIST.step) * (bw + gap) - gap / 2;
+      ctx.fillText(`${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v)}°`, Math.min(Math.max(x, 12), W - 12), H);
+    }
+    $("histNote").textContent = `${fmt((st.in1 / st.en) * 100, 0)} % vzoriek do ±1°`;
+  }
+
   function renderStats() {
     const w = statsWindow();
     const st = w ? computeStats(w) : null;
+    drawHist(st);
     $("measWin").textContent = w ? w.label : "–";
     if (st && st.en > 20) {
       valueWithUnit($("heroErr"), fmt(st.erms, 2), "°");
@@ -1385,6 +1463,16 @@
     });
   }
   $("histCsv").addEventListener("click", exportHistory);
+  for (const b of document.querySelectorAll("[data-sview]")) {
+    b.addEventListener("click", () => {
+      S.speedView = b.dataset.sview;
+      for (const x of document.querySelectorAll("[data-sview]")) x.setAttribute("aria-pressed", String(x === b));
+      $("speedLegend").hidden = S.speedView === "diff";
+      $("noteSpeed").textContent = S.speedView === "diff"
+        ? "otáčky motora 2 mínus motora 1, + = motor 2 rýchlejší" : (S.smoothMs ? `vyhladené ${S.smoothMs} ms` : "surové vzorky 2 kHz");
+      resetPanes();
+    });
+  }
   $("rxToggle").addEventListener("click", (ev) => post("/api/rx", { cmd: ev.currentTarget.dataset.cmd || "disable" }));
   $("rxReset").addEventListener("click", () => post("/api/rx", { cmd: "reset" }));
 

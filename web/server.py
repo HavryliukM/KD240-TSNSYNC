@@ -467,6 +467,7 @@ class Dashboard:
                        "ramp_range": list(RAMP_LIMITS)},
             "tx": {"state": tx_state, "fault": tx.get("fault", ""), "rpm_set": tx.get("rpm_set", 0.0) if alive else 0.0,
                    "rpm_ref": tx.get("rpm_ref"), "overruns": tx.get("overruns"), "idle": bool(tx.get("idle")),
+                   "u_limit": float(self.cfg_tx.speed_pi.voltage_limit_v) if tx_tunable else None,
                    "max_jitter_us": tx.get("max_jitter_us"), "rate_hz": tx.get("rate_hz"),
                    "sample_hz": tx.get("sample_hz"), "ctrl": tx.get("mode"),
                    "gains": self._tx_gains(tx, alive) if tx_tunable else {},
@@ -477,7 +478,7 @@ class Dashboard:
                    "max_jitter_us": rx.get("max_jitter_us"), "rate_hz": rx.get("rate_hz"),
                    "max_error_deg": rx.get("max_error_deg"), "ctrl": rx.get("mode"), "g": rx.get("g"),
                    "restarts": rx.get("restarts"), "catching": bool(rx.get("catching")),
-                   "holding": bool(rx.get("holding")),
+                   "holding": bool(rx.get("holding")), "u_limit": rx.get("u_limit"),
                    "gains": (rx.get("gains") or {}) if rx_state != "OFFLINE" else {},
                    "gain_limits": rx.get("gain_limits") or {}, "tune_msg": rx.get("tune_msg", "")},
         }

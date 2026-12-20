@@ -175,8 +175,11 @@
       <div class="panes" id="panes">
         <div class="pane" data-pane="speed">
           <div class="pane-head">
-            <h3>Otáčky <span class="unit">ot/min</span></h3>
-            <ul class="legend">
+            <div class="seg mini" role="group" aria-label="Graf otáčok">
+              <button type="button" data-sview="abs" aria-pressed="true" title="Žiadaná rýchlosť a otáčky oboch motorov">Otáčky <span class="unit">ot/min</span></button>
+              <button type="button" data-sview="diff" aria-pressed="false" title="Rozdiel otáčok motor 2 − motor 1: priamo ukazuje, ako sa motory líšia">Rozdiel M2 − M1</button>
+            </div>
+            <ul class="legend" id="speedLegend">
               <li><button type="button" data-series="wref" aria-pressed="true"><i class="key ref"></i>Žiadaná</button></li>
               <li><button type="button" data-series="w1" aria-pressed="true"><i class="key m1"></i>Motor 1</button></li>
               <li><button type="button" data-series="w2" aria-pressed="true"><i class="key m2"></i>Motor 2</button></li>
@@ -235,6 +238,10 @@
           <div class="kpi"><span class="k">Najväčšia odchýlka</span><span class="v" id="kMax">–</span><span class="s" id="kMaxSub">&nbsp;</span></div>
           <div class="kpi"><span class="k">Latencia siete</span><span class="v" id="kLat">–</span><span class="s" id="kLatSub">&nbsp;</span></div>
           <div class="kpi"><span class="k">Posun vzoriek dosiek</span><span class="v" id="kSkew">–</span><span class="s" id="kSkewSub">&nbsp;</span></div>
+        </div>
+        <div class="hist-box" id="histBox" hidden>
+          <div class="hist-head"><span>Rozdelenie odchýlky polohy</span><span id="histNote">–</span></div>
+          <canvas id="histCanvas" aria-label="Histogram odchýlky polohy motora 2 od motora 1, koše po 0,5°"></canvas>
         </div>
       </section>
 

@@ -67,6 +67,13 @@ class HoldTests(unittest.TestCase):
         c.update(0.2, 0.0, 0.002, 0.0, a_ref_dps2=1500.0)   # rozbieha sa z nuly
         self.assertFalse(c.holding)
 
+    def test_no_hold_while_motor_2_still_turns(self):
+        c = TorquePD(0.028, 0.001, 0.05, 1.5, 100.0, 0.3, 0.1, hold_deg=1.0, hold_dps=30.0)
+        c.update(0.5, -120.0, 0.002, 0.0)            # motor 1 stoji, motor 2 sa dotaca 20 ot/min
+        self.assertFalse(c.holding)
+        c.update(0.5, -6.0, 0.002, 0.0)              # motor 2 stoji
+        self.assertTrue(c.holding)
+
 
 class CatchupTests(unittest.TestCase):
     """Motor 1 uz bezi 300 ot/min, ked sa zapne sledovanie. Na doske bez dobiehania porucha 'chyba polohy'

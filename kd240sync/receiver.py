@@ -205,6 +205,7 @@ def run(cfg, motor, sock, stop_event, quiet=False) -> dict:
                     "max_error_deg": max_err, "timeout_ms": float(rc.timeout_ms), "sync_clock": sync,
                     "tel_errors": tel.errors, "restarts": rx.stream, "catching": catching,
                     "holding": bool(getattr(ctrl, "holding", False)),
+                    "u_limit": getattr(ctrl, "limit", None) if voltage_mode else None,
                     "gains": tuning.gains(ctrl, tuning.RX_GAINS) if tunable else {},
                     "gain_limits": {k: [lo, hi] for k, (_, lo, hi) in tuning.RX_GAINS.items()} if tunable else {},
                     "tune_msg": tune_msg, "tune_n": tune_n})
